@@ -16,9 +16,8 @@
 //!     gimli resolves `DW_EH_PE_pcrel` pc_begin as `eh_frame.section + offset + disp`,
 //!     so the section base must be where the bytes actually live at runtime.
 //!
-//! We **copy** the `.eh_frame` bytes into owned memory (the copy can live anywhere; only
-//! its contents and the absolute `eh_frame_svma.start` matter), so Julia may free its
-//! buffer immediately after deregistration.
+//! The `.eh_frame` is read in place. The embedder deregisters the module before it frees
+//! the buffer, so only a wrong frame in a walk already in progress can reach a freed one.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -41,7 +40,8 @@ fn note_fail(rc: i32) -> i32 {
 
 /// Build and register a JIT module from a live `.eh_frame` buffer.
 ///
-/// Returns 0 on success, `<0` on bad arguments or an unparsable `.eh_frame` (counted in
+/// Returns 0 on success, `<0` on bad arguments (including an already registered
+/// `text_lo`) or an unparsable `.eh_frame` (counted in
 /// [`JIT_REGISTER_FAILURES`]; the code then falls back to frame-pointer stepping rather
 /// than registering a module that claims a range it cannot unwind).
 pub fn register_jit_eh_frame(
@@ -60,25 +60,22 @@ pub fn register_jit_eh_frame(
     }
 
     let eh_frame_runtime = eh_frame_ptr as u64;
-    // Copy the bytes into owned memory (off the signal path).
-    // SAFETY: the caller guarantees [eh_frame_ptr, +len) is readable at call time.
-    let eh_frame_copy = Bytes::Owned(Box::from(unsafe {
-        core::slice::from_raw_parts(eh_frame_ptr, eh_frame_len)
-    }));
+    // SAFETY: the caller keeps the buffer readable until the module is deregistered.
+    let eh_frame: Bytes = unsafe { core::slice::from_raw_parts(eh_frame_ptr, eh_frame_len) };
 
     // Validate that the section parses end-to-end before handing it to framehop:
     // framehop's internal FDE-index build has no error channel back to us, and an
     // unparsable .eh_frame would otherwise register a module that *claims*
     // [text_lo, text_hi) while providing no unwind data — shadowing the frame-pointer
     // fallback. Failing loudly (counted in fh_jit_register_failures) is strictly better.
-    if fde_pc_range(&eh_frame_copy, eh_frame_runtime).is_none() {
+    if fde_pc_range(eh_frame, eh_frame_runtime).is_none() {
         return note_fail(-3);
     }
 
     let info: ExplicitModuleSectionInfo<Bytes> = ExplicitModuleSectionInfo {
         // base_svma == base_avma == text_lo (see module docs).
         base_svma: text_lo,
-        eh_frame: Some(eh_frame_copy),
+        eh_frame: Some(eh_frame),
         // The *runtime* address range of the original buffer drives pcrel resolution.
         eh_frame_svma: Some(Range {
             start: eh_frame_runtime,
@@ -99,7 +96,9 @@ pub fn register_jit_eh_frame(
         info,
     );
 
-    super::add_jit_module(text_lo, eh_frame_runtime, module);
+    if !super::add_jit_module(text_lo, eh_frame_runtime, module) {
+        return note_fail(-4);
+    }
     0
 }
 

@@ -597,12 +597,12 @@ mod jit_path {
         eh_frame_addr: u64,
         eh_frame_len: usize,
     ) -> Module<state::Bytes> {
-        let eh_frame_copy: state::Bytes = state::Bytes::Owned(Box::from(unsafe {
-            core::slice::from_raw_parts(eh_frame_addr as *const u8, eh_frame_len)
-        }));
+        // The test binary's own .eh_frame, mapped for the life of the process.
+        let eh_frame: state::Bytes =
+            unsafe { core::slice::from_raw_parts(eh_frame_addr as *const u8, eh_frame_len) };
         let info: ExplicitModuleSectionInfo<state::Bytes> = ExplicitModuleSectionInfo {
             base_svma: bias, // == base_avma == text_lo
-            eh_frame: Some(eh_frame_copy),
+            eh_frame: Some(eh_frame),
             eh_frame_svma: Some(Range {
                 start: eh_frame_addr,
                 end: eh_frame_addr + eh_frame_len as u64,
@@ -860,6 +860,21 @@ mod signal_frame {
             "walk from the handler did not reach the interrupted code\n walk={walk:#x?}\n expected={expected:#x?}"
         );
     }
+}
+
+/// A second registration at the same `text_lo` fails until the first is deregistered.
+#[test]
+fn jit_registration_requires_deregistration() {
+    ensure_init();
+    let text_lo = 0x30_0000_0000u64;
+    let eh = synthetic_eh_frame(text_lo, 0x800);
+    let reg =
+        || crate::modules::register_jit_eh_frame(eh.as_ptr(), eh.len(), text_lo, text_lo + 0x800);
+    assert_eq!(reg(), 0);
+    assert!(reg() < 0);
+    crate::modules::deregister_jit(text_lo);
+    assert_eq!(reg(), 0);
+    crate::modules::deregister_jit(text_lo);
 }
 
 /// Prints the cost of one JIT registration as registered modules accumulate. Run with

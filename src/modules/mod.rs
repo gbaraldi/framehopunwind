@@ -369,25 +369,20 @@ pub(crate) fn image_removed(key: u64) {
 // ---------------------------------------------------------------------------
 
 /// Add a single already-built JIT module under `key` (== `text_lo` == `avma_range.start`),
-/// recording `eh_frame_addr` so it can later be deregistered by eh_frame pointer.
-pub(crate) fn add_jit_module(key: u64, eh_frame_addr: u64, module: Module<Bytes>) {
+/// recording `eh_frame_addr` so it can later be deregistered by eh_frame pointer. Returns
+/// false, and changes nothing, if a module is already registered under `key`.
+pub(crate) fn add_jit_module(key: u64, eh_frame_addr: u64, module: Module<Bytes>) -> bool {
     let mut reg = registry();
-    state::with_writer(|unw| {
-        // If re-registering the same key, remove the stale one first.
-        if reg.jit_keys.contains(&key) {
-            unw.remove_module(key);
-        }
-        unw.add_module(module);
-    });
-    reg.jit_keys.insert(key);
-    // Purge any previous eh_frame mapping for this key so a late deregister with a stale
-    // pointer cannot delete the module we are registering now.
-    forget_jit_eh_frame(&mut reg, key);
+    if !reg.jit_keys.insert(key) {
+        return false;
+    }
+    state::with_writer(|unw| unw.add_module(module));
     if let Some(prev_key) = reg.jit_by_eh_frame.insert(eh_frame_addr, key) {
         // That module can no longer be deregistered by this eh_frame address.
         reg.jit_eh_frame_by_key.remove(&prev_key);
     }
     reg.jit_eh_frame_by_key.insert(key, eh_frame_addr);
+    true
 }
 
 /// Drop `key`'s eh_frame mapping, if it still has one.

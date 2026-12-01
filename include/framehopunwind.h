@@ -59,23 +59,24 @@
  *   5. On Windows, the embedder must call fh_fini before it unloads this library, after
  *      profiling stops. Otherwise, a loader notification after the unload calls into
  *      unmapped code. Process exit needs no call.
- *   6. The embedder must not walk while it unloads an object, or must recover from the
- *      fault this can cause. On Linux and FreeBSD, and on Windows without DLL
- *      notifications, it must also call fh_modules_refresh after every dlclose (see Module
- *      lifetime).
+ *   6. The embedder must not unload an object, or free the buffer of a JIT module, while
+ *      a walk is unwinding that code. It must call fh_modules_refresh after every dlopen
+ *      and dlclose, and deregister a JIT module before it frees the buffer.
  *
- * Module lifetime. The unwind tables and code of loaded objects are read in place, never
- * copied. On macOS and Windows, the loader's callbacks keep the module set current: an
- * object's module is removed before the object is unmapped. On Linux and FreeBSD, call
- * fh_modules_refresh after every dlopen and dlclose (obligations 3, 4 and 6). Until then,
- * walks use the old set, and frames in newly loaded objects are unwound by frame pointer.
- * Windows works the same way if it does not accept this library's DLL notifications. Once
- * process shutdown has begun (ExitProcess), Windows no longer updates the set.
+ * Module lifetime. The unwind tables and code of loaded objects, and the .eh_frame
+ * buffers of JIT modules, are read in place, never copied. fh_modules_refresh updates the
+ * set after a dlopen or dlclose (obligations 3, 4 and 6). Until then, walks use the old
+ * set, and frames in newly loaded objects are unwound by frame pointer. On macOS, and on
+ * Windows when it accepts this library's DLL notifications, the loader also notifies this
+ * library of every load and unload: an object's module is removed before the object is
+ * unmapped, and fh_modules_refresh has no effect. Once process shutdown has begun
+ * (ExitProcess), Windows no longer updates the set.
  *
- * Unloading can make a walk fault. A walk that runs while an object is unloaded can read
- * the unmapped object. On Linux and FreeBSD, and on Windows without DLL notifications, a
- * dlclose without a following fh_modules_refresh also leaves a module whose tables may be
- * unmapped. Julia recovers from such faults with jl_set_safe_restore.
+ * Unloading can make a walk fault. Removing a module does not wait for walks in progress,
+ * so a walk that reaches a wrong frame can read an unloaded object or a freed JIT buffer.
+ * Without loader notifications, an unloaded object also stays in the set until the next
+ * fh_modules_refresh, so even a correct walk through code loaded into its range reads its
+ * tables. Julia recovers from such faults with jl_set_safe_restore.
  *
  * Surviving a faulting read by longjmp-ing out of fh_step (Julia's jl_set_safe_restore)
  * crosses this library's Rust frames, which Rust defines only for frames without
@@ -244,8 +245,8 @@ void fh_cursor_fini(fh_cursor *cur);
 /* ---- JIT registration (NOT async-signal-safe) ---- */
 
 /* Register a JIT module from a live .eh_frame buffer (DWARF platforms: Linux/FreeBSD/
- * macOS) covering code in [text_lo, text_hi). The bytes are copied, so the caller may
- * free its buffer after deregistration. Returns 0 on success, <0 on bad arguments. */
+ * macOS) covering code in [text_lo, text_hi). The buffer must stay readable and
+ * unchanged until the module is deregistered. Returns 0 on success, <0 on bad arguments. */
 int fh_register_jit(const uint8_t *eh_frame, size_t eh_frame_len,
                     uint64_t text_lo, uint64_t text_hi);
 

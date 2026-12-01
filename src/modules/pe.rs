@@ -410,8 +410,7 @@ unsafe fn build_pe_module(base: u64, size: u64) -> Option<Module<Bytes>> {
                 if len == 0 {
                     return None;
                 }
-                let bytes =
-                    Bytes::Mapped(core::slice::from_raw_parts(base_ptr.add(rva as usize), len));
+                let bytes = core::slice::from_raw_parts(base_ptr.add(rva as usize), len);
                 return Some((rva, bytes));
             }
         }
