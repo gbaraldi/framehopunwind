@@ -253,7 +253,7 @@ unsafe fn build_image(
 
 /// The image bytes at `ptr`, read in place (see `Bytes`).
 unsafe fn mapped(ptr: *const u8, len: usize) -> Bytes {
-    Bytes::Mapped(core::slice::from_raw_parts(ptr, len))
+    core::slice::from_raw_parts(ptr, len)
 }
 
 fn seg_name_eq(field: &[libc::c_char; 16], name: &[u8]) -> bool {

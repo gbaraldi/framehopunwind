@@ -29,30 +29,8 @@ use framehop::{CacheNative, FrameAddress, MustNotAllocateDuringUnwind, UnwindReg
 
 use crate::modlist::{ModuleList, ModuleMemo};
 
-/// Unwind-section and code bytes. A loaded object's are read in place (`Mapped`) and are
-/// valid only while the object stays mapped (see "Module lifetime" in the header). A JIT
-/// module's `.eh_frame` is copied (`Owned`), so the embedder may free its buffer once it
-/// deregisters the module.
-pub enum Bytes {
-    Owned(Box<[u8]>),
-    Mapped(&'static [u8]),
-}
-
-impl core::ops::Deref for Bytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Bytes::Owned(bytes) => bytes,
-            Bytes::Mapped(bytes) => bytes,
-        }
-    }
-}
-
-impl Default for Bytes {
-    fn default() -> Self {
-        Bytes::Mapped(&[])
-    }
-}
+/// Unwind-section and code bytes, read in place (see "Module lifetime" in the header).
+pub type Bytes = &'static [u8];
 
 /// The module set that walks look addresses up in.
 pub type Unw = ModuleList;

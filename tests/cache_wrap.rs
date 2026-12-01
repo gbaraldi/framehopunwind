@@ -93,6 +93,7 @@ fn active_cursor_survives_generation_wrap_without_stale_rules_or_allocation() {
         // Keep this slot occupied through every writer sweep in the old design.
         // Each replacement removes and adds a module: 65536 mutations total.
         for _ in 0..32768 {
+            fh_deregister_jit(PC);
             assert_eq!(fh_register_jit(new.as_ptr(), new.len(), PC, PC + 0x100), 0);
         }
         fh_get_reg(&cur, &mut ip, &mut out_sp);

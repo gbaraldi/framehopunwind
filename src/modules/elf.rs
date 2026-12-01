@@ -179,11 +179,10 @@ extern "C" fn callback(
     let eh_frame_len = (eh_frame_end - eh_frame_avma) as usize;
 
     // SAFETY: both sections are mapped for as long as the object is loaded (see `Bytes`).
-    let eh_frame_hdr =
-        Bytes::Mapped(unsafe { core::slice::from_raw_parts(hdr_avma as *const u8, hdr_len) });
-    let eh_frame = Bytes::Mapped(unsafe {
-        core::slice::from_raw_parts(eh_frame_avma as *const u8, eh_frame_len)
-    });
+    let eh_frame_hdr: Bytes =
+        unsafe { core::slice::from_raw_parts(hdr_avma as *const u8, hdr_len) };
+    let eh_frame: Bytes =
+        unsafe { core::slice::from_raw_parts(eh_frame_avma as *const u8, eh_frame_len) };
 
     let name = if info.dlpi_name.is_null() || unsafe { *info.dlpi_name } == 0 {
         String::from("<main>")
