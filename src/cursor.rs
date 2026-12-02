@@ -284,6 +284,13 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
     let stack_hi = inner.stack_hi;
     let stack_lo2 = inner.stack_lo2;
     let stack_hi2 = inner.stack_hi2;
+    // Unwinding a frame reads only at or above its sp, except for the red zone below it
+    // (128 bytes on x86-64 and on Apple arm64). The bounds can include memory below sp
+    // that is not mapped, such as a guard page at the bottom of the stack, which a frame
+    // pointer that is not one could otherwise reach: framehop's aarch64 frame-pointer rule
+    // reads before it checks that the frame moves up the stack.
+    const RED_ZONE: u64 = 128;
+    let sp_floor = inner.regs.sp().saturating_sub(RED_ZONE);
     let mut read_stack = move |addr: u64| -> Result<u64, ()> {
         // Bounded + aligned read of the target stack. This caps how far a stray pointer
         // can reach but is fault-*bounded*, not fault-free: with only the SP-derived
@@ -292,7 +299,7 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
         let end = addr.saturating_add(8);
         let in_window = addr >= stack_lo && end <= stack_hi;
         let in_window2 = addr >= stack_lo2 && end <= stack_hi2;
-        if !(in_window || in_window2) || (addr & 0x7) != 0 {
+        if !(in_window || in_window2) || addr < sp_floor || (addr & 0x7) != 0 {
             return Err(());
         }
         // SAFETY: addr is within the thread's stack window and 8-aligned. With exact

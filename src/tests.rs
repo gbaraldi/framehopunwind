@@ -972,3 +972,43 @@ fn unknown_register_falls_back_to_the_frame_pointer() {
     fh_cursor_fini(&mut cur);
     crate::modules::deregister_jit(text_lo);
 }
+
+/// A frame pointer below sp ends the walk without a read, even when the bounds include
+/// that memory: here, a guard page at the bottom of a stack, as Julia's task stacks have.
+#[cfg(unix)]
+#[test]
+fn frame_pointer_below_sp_is_not_read() {
+    use crate::api::{fh_cursor_fini, fh_cursor_init_bounds, fh_init, fh_step};
+
+    // SAFETY: plain libc calls on a new mapping, which is never freed.
+    let lo = unsafe {
+        let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let m = libc::mmap(
+            core::ptr::null_mut(),
+            3 * page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(m, libc::MAP_FAILED);
+        assert_eq!(libc::mprotect(m, page, libc::PROT_NONE), 0);
+        m as u64
+    };
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let hi = lo + 3 * page;
+    // An ip in no module, so the walk uses the frame pointer, which points into the guard
+    // page below sp.
+    let (ip, sp, fp) = (0x1000, lo + 2 * page, lo + 16);
+    let ctx = FhContext {
+        r: [ip, sp, fp, 0, 0],
+    };
+    assert_eq!(fh_init(0), 0);
+    // SAFETY: an all-zero cursor is the state before fh_cursor_init.
+    let mut cur: FhCursor = unsafe { core::mem::zeroed() };
+    assert_eq!(fh_cursor_init_bounds(&mut cur, &ctx, lo, hi), 0);
+    let (mut out_ip, mut out_sp) = (0, 0);
+    assert_eq!(fh_step(&mut cur, &mut out_ip, &mut out_sp), 0);
+    assert_eq!((out_ip, out_sp), (ip, sp));
+    fh_cursor_fini(&mut cur);
+}
