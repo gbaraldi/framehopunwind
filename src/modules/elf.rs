@@ -16,6 +16,7 @@ use crate::state::Bytes;
 
 const PT_LOAD: u32 = 1;
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+const PF_R: u32 = 4;
 const PF_X: u32 = 1;
 
 /// A module's unwind sections + geometry, captured under the dl lock.
@@ -154,18 +155,23 @@ extern "C" fn callback(
 
     let hdr_avma = bias + hdr_phdr.p_vaddr;
     let hdr_len = hdr_phdr.p_memsz as usize;
-    if hdr_len < 4 {
-        return 0;
+    // The loader does not check that PT_GNU_EH_FRAME lies in a loaded segment.
+    match containing_segment_end(phdrs, bias, hdr_avma) {
+        Some(end) if hdr_len >= 4 && hdr_len as u64 <= end - hdr_avma => {}
+        _ => return 0,
     }
 
     // Decode the eh_frame start address from the header.
+    // SAFETY: the header lies in a readable PT_LOAD segment, which stays mapped while the
+    // loader lock is held.
     let eh_frame_avma = match unsafe { decode_eh_frame_start(hdr_avma as *const u8, hdr_len) } {
         Some(a) => a,
         None => return 0,
     };
 
-    // Bound the eh_frame slice by the end of its containing PT_LOAD segment (an overlong
-    // slice is safe: the eh_frame_hdr index makes framehop touch only the target FDE).
+    // Bound the eh_frame slice by the end of its containing readable PT_LOAD segment (an
+    // overlong slice is safe: the eh_frame_hdr index makes framehop touch only the target
+    // FDE).
     let eh_frame_end = match containing_segment_end(phdrs, bias, eh_frame_avma) {
         Some(e) if e > eh_frame_avma => e,
         _ => return 0,
@@ -240,10 +246,10 @@ pub fn load_counts() -> Option<(u64, u64)> {
     counts
 }
 
-/// Find the end AVMA of the PT_LOAD segment containing `addr`.
+/// Find the end AVMA of the readable PT_LOAD segment containing `addr`.
 fn containing_segment_end(phdrs: &[libc::Elf64_Phdr], bias: u64, addr: u64) -> Option<u64> {
     for ph in phdrs {
-        if ph.p_type != PT_LOAD {
+        if ph.p_type != PT_LOAD || ph.p_flags & PF_R == 0 {
             continue;
         }
         let lo = bias + ph.p_vaddr;
