@@ -38,6 +38,8 @@ mod capture;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod cursor;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod faultsafe;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod modules;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod sigreturn;
@@ -144,6 +146,19 @@ mod api {
     #[no_mangle]
     pub extern "C" fn fh_fini() {
         crate::modules::fini();
+    }
+
+    /// If the fault described by `ucontext` happened in a read by this library, resume
+    /// execution so that the read reports failure, and return 1. Otherwise return 0. Intended
+    /// to be called first from the embedder's SIGSEGV and SIGBUS handlers, with the
+    /// handler's third argument; on 1 the handler returns at once. On Windows, intended to
+    /// be called from a vectored exception handler with the exception's `ContextRecord`; on
+    /// 1 the handler returns `EXCEPTION_CONTINUE_EXECUTION`. Async-signal-safe.
+    #[no_mangle]
+    pub extern "C" fn fh_fault_fixup(ucontext: *mut c_void) -> c_int {
+        // SAFETY: the caller passes a signal handler's ucontext, an exception's context
+        // record, or null.
+        unsafe { crate::faultsafe::fixup(ucontext) as c_int }
     }
 
     /// Diagnostic: number of JIT modules currently registered with framehop.
@@ -364,6 +379,10 @@ mod api_stub {
     pub extern "C" fn fh_get_reg(_cur: *const c_void, _ip: *mut u64, _sp: *mut u64) {}
     #[no_mangle]
     pub extern "C" fn fh_cursor_fini(_cur: *mut c_void) {}
+    #[no_mangle]
+    pub extern "C" fn fh_fault_fixup(_ucontext: *mut c_void) -> c_int {
+        0
+    }
     #[no_mangle]
     pub extern "C" fn fh_register_jit(
         _eh_frame: *const u8,
