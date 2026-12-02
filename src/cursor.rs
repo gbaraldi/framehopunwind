@@ -19,7 +19,9 @@
 //! `fh_step`'s stack reads are bounds-checked but only *fault-bounded*: with the
 //! sp-derived fallback window (a thread that did not call `fh_thread_register`) a bad
 //! address can still hit `SIGSEGV`. We deliberately do **not** install a `SIGSEGV` handler
-//! (it would conflict with the embedder's). Three consequences the caller must respect:
+//! (it would conflict with the embedder's). Stack reads are checked loads (see
+//! `faultsafe`): a fault ends the walk if the embedder's handler calls `fh_fault_fixup`.
+//! Three consequences the caller must respect:
 //!
 //!  1. To make reads fault-free, give every walk exact mapped bounds (register the thread,
 //!     or pass the target's stack range to [`cursor_init_bounds`]); out-of-stack reads
@@ -288,17 +290,15 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
         // Bounded + aligned read of the target stack. This caps how far a stray pointer
         // can reach but is fault-*bounded*, not fault-free: with only the SP-derived
         // fallback window the range may include unmapped pages, so the read below can still
-        // fault and the embedder must catch SIGSEGV (Julia: jl_set_safe_restore).
+        // fault. The read fails cleanly if the embedder's handler calls fh_fault_fixup
+        // (see `faultsafe`).
         let end = addr.saturating_add(8);
         let in_window = addr >= stack_lo && end <= stack_hi;
         let in_window2 = addr >= stack_lo2 && end <= stack_hi2;
         if !(in_window || in_window2) || (addr & 0x7) != 0 {
             return Err(());
         }
-        // SAFETY: addr is within the thread's stack window and 8-aligned. With exact
-        // registered bounds this never faults; with the fallback window a residual fault is
-        // possible and is the embedder's SIGSEGV handler's responsibility.
-        Ok(unsafe { core::ptr::read_volatile(addr as *const u64) })
+        crate::faultsafe::load_u64(addr).ok_or(())
     };
 
     // Past the kernel's signal trampoline, the caller stopped at the restored pc, so

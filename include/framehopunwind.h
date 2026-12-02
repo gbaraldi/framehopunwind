@@ -10,7 +10,7 @@
  *     handler / profiler sampler. No allocation, no locks, no free. NOTE: fh_step reads
  *     target stack memory and, unless exact thread stack bounds were registered via
  *     fh_thread_register, the read is fault-*bounded* not fault-free; the embedder MUST
- *     install a SIGSEGV handler (Julia uses jl_set_safe_restore) to survive a bad read.
+ *     handle SIGSEGV to survive a bad read (see fh_fault_fixup).
  *
  *   * Mutating path (NOT async-signal-safe): fh_init, fh_thread_register,
  *     fh_modules_refresh, fh_register_jit, fh_deregister_jit. Call off the signal path
@@ -29,8 +29,9 @@
  *     embedder-managed stack (e.g. a Julia task stack): the registered bounds CANNOT
  *     apply — pass the target's stack range to fh_cursor_init_bounds instead.
  * With exact bounds, out-of-stack addresses become a clean end-of-stack instead of a
- * fault. This crate does NOT install its own SIGSEGV handler (it would conflict with the
- * embedder's, e.g. Julia's).
+ * fault. This library installs no fault handler. A faulting read ends the walk if the
+ * embedder's SIGSEGV and SIGBUS handlers (on Windows, a vectored exception handler) call
+ * fh_fault_fixup first.
  *
  * ---------------------------------------------------------------------------
  * Concurrency contract
@@ -240,6 +241,14 @@ void fh_get_reg(const fh_cursor *cur, uint64_t *ip, uint64_t *sp);
 /* Release the cursor's pooled slot. Idempotent. MUST be called when stepping stops
  * (the cursor holds a pooled cache+slot until then). */
 void fh_cursor_fini(fh_cursor *cur);
+
+/* If the fault described by ucontext happened in a read by this library, resume execution so
+ * that the read reports failure, and return 1. Otherwise return 0. Intended to be called
+ * first from the embedder's SIGSEGV and SIGBUS handlers, with the handler's third argument;
+ * on 1 the handler returns at once. On Windows, call it from a vectored exception handler
+ * with the exception's ContextRecord; on 1 the handler returns EXCEPTION_CONTINUE_EXECUTION.
+ * Async-signal-safe. */
+int fh_fault_fixup(void *ucontext);
 
 /* ---- JIT registration (NOT async-signal-safe) ---- */
 
