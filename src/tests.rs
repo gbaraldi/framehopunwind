@@ -1012,3 +1012,60 @@ fn frame_pointer_below_sp_is_not_read() {
     assert_eq!((out_ip, out_sp), (ip, sp));
     fh_cursor_fini(&mut cur);
 }
+
+/// A frame on one stack whose unwind info reads its caller's state from the other stack
+/// is unwound when the other stack lies below it.
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn second_window_below_sp_is_read() {
+    use crate::api::{fh_cursor_fini, fh_cursor_init_bounds2, fh_get_reg, fh_init, fh_step};
+
+    let (text_lo, caller_ip) = (0x31_0000_0000u64, 0x32_0000_0000u64);
+    // As `synthetic_eh_frame`, with an FDE that says: CFA = [rbp], return address at
+    // [rbp + 8].
+    let mut eh = Vec::new();
+    eh.extend_from_slice(&16u32.to_le_bytes());
+    eh.extend_from_slice(&0u32.to_le_bytes());
+    eh.extend_from_slice(&[1, b'z', b'R', 0, 0x01, 0x78, 16, 0x01, 0x00, 0, 0, 0]);
+    eh.extend_from_slice(&32u32.to_le_bytes());
+    eh.extend_from_slice(&24u32.to_le_bytes());
+    eh.extend_from_slice(&text_lo.to_le_bytes());
+    eh.extend_from_slice(&0x100u64.to_le_bytes());
+    // DW_CFA_def_cfa_expression { DW_OP_breg6 0, DW_OP_deref },
+    // DW_CFA_expression r16 { DW_OP_breg6 8 }, padding.
+    eh.extend_from_slice(&[0, 0x0f, 3, 0x76, 0, 0x06, 0x10, 16, 2, 0x76, 8, 0]);
+    eh.extend_from_slice(&0u32.to_le_bytes());
+
+    // Two stacks in one buffer: the frame is on the upper one, and rbp points into the
+    // lower one.
+    let mut stacks = [0u64; 512];
+    let lo = stacks.as_mut_ptr() as u64;
+    let mid = lo + 2048;
+    let (sp, bp, caller_sp) = (mid + 512, lo + 512, lo + 1024);
+    // SAFETY: both words are inside `stacks`.
+    unsafe {
+        *(bp as *mut u64) = caller_sp;
+        *((bp + 8) as *mut u64) = caller_ip;
+    }
+    let ctx = FhContext {
+        r: [text_lo + 32, sp, bp, 0, 0],
+    };
+    assert_eq!(fh_init(0), 0);
+    let eh_end = text_lo + 0x100;
+    assert_eq!(
+        crate::modules::register_jit_eh_frame(eh.as_ptr(), eh.len(), text_lo, eh_end),
+        0
+    );
+    // SAFETY: an all-zero cursor is the state before fh_cursor_init.
+    let mut cur: FhCursor = unsafe { core::mem::zeroed() };
+    assert_eq!(
+        fh_cursor_init_bounds2(&mut cur, &ctx, mid, mid + 2048, lo, mid),
+        0
+    );
+    let (mut ip, mut out_sp) = (0, 0);
+    assert_eq!(fh_step(&mut cur, &mut ip, &mut out_sp), 1);
+    fh_get_reg(&cur, &mut ip, &mut out_sp);
+    assert_eq!((ip, out_sp), (caller_ip, caller_sp));
+    fh_cursor_fini(&mut cur);
+    crate::modules::deregister_jit(text_lo);
+}
