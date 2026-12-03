@@ -18,7 +18,7 @@
 //! The **read path** — [`fh_capture_context`], [`fh_context_from_ucontext`],
 //! [`fh_cursor_init`], [`fh_step`], [`fh_get_reg`], [`fh_cursor_fini`] — is
 //! async-signal-safe: no allocation, no locks, no `free`. The **mutating path**
-//! ([`fh_init`], [`fh_register_jit`], [`fh_modules_refresh`], …) is not, and is meant to
+//! ([`fh_init`], [`fh_register_jit_ranges`], [`fh_modules_refresh`], …) is not, and is meant to
 //! run off the signal path (JIT compile time, dlopen, startup). It needs no exclusion from
 //! concurrent walks.
 //!
@@ -148,14 +148,15 @@ mod api {
         crate::modules::fini();
     }
 
-    /// Diagnostic: number of JIT modules currently registered with framehop.
+    /// Diagnostic: number of JIT objects currently registered.
     #[no_mangle]
     pub extern "C" fn fh_jit_module_count() -> usize {
         crate::modules::jit_module_count()
     }
 
     /// Diagnostic: cumulative number of JIT registrations that failed (e.g. unparsable
-    /// `.eh_frame`). A nonzero value means some JIT code fell back to frame pointers.
+    /// `.eh_frame`). A nonzero value means some JIT code fell back to frame pointers, or
+    /// was unwound with an earlier registration's unwind info.
     #[no_mangle]
     pub extern "C" fn fh_jit_register_failures() -> usize {
         crate::modules::jit_register_failures()
@@ -267,29 +268,35 @@ mod api {
         crate::cursor::cursor_fini(cur);
     }
 
-    /// Register a JIT module from a live `.eh_frame` buffer covering code in
-    /// `[text_lo, text_hi)`. The buffer must stay readable and unchanged until the module is
-    /// deregistered and no walk is unwinding that code. Returns 0 on success, `<0` on bad
-    /// arguments or if a module is already registered at `text_lo`. Not async-signal-safe.
-    #[no_mangle]
-    pub extern "C" fn fh_register_jit(
-        eh_frame: *const u8,
-        eh_frame_len: usize,
-        text_lo: u64,
-        text_hi: u64,
-    ) -> c_int {
-        crate::modules::register_jit_eh_frame(eh_frame, eh_frame_len, text_lo, text_hi)
-    }
-
-    /// Like `fh_register_jit`, but derive the covered code range from the `.eh_frame`'s
-    /// FDEs (the caller need not compute text_lo/text_hi). Returns 0 on success, <0 on
-    /// error. Not async-signal-safe.
+    /// Like `fh_register_jit_ranges`, with the code ranges that the `.eh_frame`'s FDEs cover.
+    /// Not async-signal-safe.
     #[no_mangle]
     pub extern "C" fn fh_register_jit_auto(eh_frame: *const u8, eh_frame_len: usize) -> c_int {
         crate::modules::register_jit_eh_frame_auto(eh_frame, eh_frame_len)
     }
 
-    /// Deregister a JIT module previously registered with `text_lo`. Not async-signal-safe.
+    /// Register a JIT object from a live `.eh_frame` buffer and the address ranges `[lo, hi)`
+    /// of the object's code. Each range must hold only this object's code, and every FDE
+    /// must lie in a range. The ranges may be given in any order. The object's code must
+    /// span less than 4 GiB. The buffer must stay readable and unchanged until the object is
+    /// deregistered and no walk is unwinding its code. Returns 0 on success, `<0` on bad
+    /// arguments, an `.eh_frame` without usable FDEs, a range that starts where a registered
+    /// one does, or an FDE outside every range. Not async-signal-safe.
+    #[no_mangle]
+    pub extern "C" fn fh_register_jit_ranges(
+        eh_frame: *const u8,
+        eh_frame_len: usize,
+        ranges: *const crate::modules::FhCodeRange,
+        num_ranges: usize,
+    ) -> c_int {
+        // SAFETY: the caller passes `num_ranges` readable ranges, or null.
+        unsafe {
+            crate::modules::register_jit_eh_frame_ranges(eh_frame, eh_frame_len, ranges, num_ranges)
+        }
+    }
+
+    /// Deregister the JIT object whose lowest code address is `text_lo`. Not
+    /// async-signal-safe.
     #[no_mangle]
     pub extern "C" fn fh_deregister_jit(text_lo: u64) {
         crate::modules::deregister_jit(text_lo);
@@ -368,16 +375,16 @@ mod api_stub {
     #[no_mangle]
     pub extern "C" fn fh_cursor_fini(_cur: *mut c_void) {}
     #[no_mangle]
-    pub extern "C" fn fh_register_jit(
-        _eh_frame: *const u8,
-        _eh_frame_len: usize,
-        _text_lo: u64,
-        _text_hi: u64,
-    ) -> c_int {
+    pub extern "C" fn fh_register_jit_auto(_eh_frame: *const u8, _eh_frame_len: usize) -> c_int {
         -1
     }
     #[no_mangle]
-    pub extern "C" fn fh_register_jit_auto(_eh_frame: *const u8, _eh_frame_len: usize) -> c_int {
+    pub extern "C" fn fh_register_jit_ranges(
+        _eh_frame: *const u8,
+        _eh_frame_len: usize,
+        _ranges: *const c_void,
+        _num_ranges: usize,
+    ) -> c_int {
         -1
     }
     #[no_mangle]

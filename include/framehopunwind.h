@@ -13,7 +13,7 @@
  *     install a SIGSEGV handler (Julia uses jl_set_safe_restore) to survive a bad read.
  *
  *   * Mutating path (NOT async-signal-safe): fh_init, fh_thread_register,
- *     fh_modules_refresh, fh_register_jit, fh_deregister_jit. Call off the signal path
+ *     fh_modules_refresh, fh_register_jit_ranges, fh_deregister_jit. Call off the signal path
  *     (startup, dlopen, JIT compile). They need no exclusion from concurrent walks.
  *
  * ---------------------------------------------------------------------------
@@ -115,7 +115,7 @@
  *   unw_init_local / unw_init_local2        -> fh_cursor_init
  *   (no libunwind equivalent; sampler path) -> fh_cursor_init_bounds
  *   unw_get_reg(IP/SP) + unw_step           -> fh_step  (output-then-advance)
- *   _U_dyn_register / RtlAddFunctionTable   -> fh_register_jit
+ *   _U_dyn_register / RtlAddFunctionTable   -> fh_register_jit_ranges
  *   _U_dyn_cancel   / RtlDeleteFunctionTable-> fh_deregister_jit
  */
 #ifndef FRAMEHOPUNWIND_H
@@ -156,7 +156,7 @@ _Static_assert(sizeof(fh_cursor) == FH_CURSOR_SIZE, "fh_cursor ABI size drift");
 /* 1 if this build can unwind natively on the current (os, arch); 0 otherwise.
  * When 0 on a non-x86_64/non-aarch64 build, all other functions are no-op stubs
  * returning failure. When 0 on a supported arch but unhandled OS, the lifecycle calls
- * (fh_init, fh_register_jit, ...) still succeed against an empty module set and only the
+ * (fh_init, fh_register_jit_ranges, ...) still succeed against an empty module set and only the
  * cursor path fails (fh_cursor_init < 0). Either way the caller should gate here and
  * keep using the existing unwinder (libunwind / dbghelp). */
 int fh_supported(void);
@@ -184,10 +184,11 @@ void fh_modules_refresh(void);
  * has no effect. */
 void fh_fini(void);
 
-/* Diagnostics: number of JIT modules currently registered, and the cumulative count of
- * failed JIT registrations (bad arguments or unparsable .eh_frame — such code falls back
- * to frame-pointer stepping — or a text_lo that is already registered, which keeps the
- * earlier module). Useful for asserting in embedder tests that registration
+/* Diagnostics: number of JIT objects currently registered, and the cumulative count of
+ * failed JIT registrations (bad arguments, an unparsable .eh_frame, or an FDE outside
+ * every code range — such code falls back to frame-pointer stepping — or a range that
+ * starts where a registered one does, which keeps the earlier object). Useful for
+ * asserting in embedder tests that registration
  * is actually happening. Not async-signal-safe (takes the registry lock). */
 size_t fh_jit_module_count(void);
 size_t fh_jit_register_failures(void);
@@ -245,22 +246,30 @@ void fh_cursor_fini(fh_cursor *cur);
 
 /* ---- JIT registration (NOT async-signal-safe) ---- */
 
-/* Register a JIT module from a live .eh_frame buffer (DWARF platforms: Linux/FreeBSD/
- * macOS) covering code in [text_lo, text_hi). The buffer must stay readable and
- * unchanged until the module is deregistered and no walk is unwinding that code
- * (obligation 6). Returns 0 on success, <0 on bad arguments or if a module is already
- * registered at text_lo. */
-int fh_register_jit(const uint8_t *eh_frame, size_t eh_frame_len,
-                    uint64_t text_lo, uint64_t text_hi);
+/* An address range [lo, hi) of a JIT object's code. */
+typedef struct fh_code_range {
+    uint64_t lo;
+    uint64_t hi;
+} fh_code_range;
 
-/* Like fh_register_jit, but derive [text_lo, text_hi) from the .eh_frame's FDEs.
- * Convenient for register_eh_frames(Addr, Size), which has only the eh_frame buffer. */
+/* Register a JIT object from a live .eh_frame buffer (DWARF platforms: Linux/FreeBSD/
+ * macOS) and the address ranges of the object's code. Each range must hold only this
+ * object's code, and every FDE must lie in a range. The ranges may be given in any order.
+ * The object's code must span less than 4 GiB. The buffer must stay readable and
+ * unchanged until the object is deregistered and no walk is unwinding its code
+ * (obligation 6). Returns 0 on success, <0 on bad arguments, an .eh_frame without usable
+ * FDEs, a range that starts where a registered one does, or an FDE outside every range. */
+int fh_register_jit_ranges(const uint8_t *eh_frame, size_t eh_frame_len,
+                           const fh_code_range *ranges, size_t num_ranges);
+
+/* Like fh_register_jit_ranges, with the code ranges that the .eh_frame's FDEs cover.
+ * Intended for callers that have only the .eh_frame buffer. */
 int fh_register_jit_auto(const uint8_t *eh_frame, size_t eh_frame_len);
 
-/* Deregister a JIT module previously registered with the same text_lo. */
+/* Deregister the JIT object whose lowest code address is text_lo. */
 void fh_deregister_jit(uint64_t text_lo);
 
-/* Deregister a JIT module by the .eh_frame pointer used at registration. Convenient for
+/* Deregister a JIT object by the .eh_frame pointer used at registration. Intended for
  * deregister_eh_frames(Addr, Size), which only retains Addr. */
 void fh_deregister_jit_eh_frame(const uint8_t *eh_frame);
 

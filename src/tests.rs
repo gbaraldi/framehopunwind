@@ -1084,3 +1084,138 @@ fn second_window_below_sp_is_read() {
     fh_cursor_fini(&mut cur);
     crate::modules::deregister_jit(text_lo);
 }
+
+/// A JIT object whose code is in two places, with another object's code between them: each
+/// object's frames are unwound with its own FDEs, whichever way the first was registered.
+#[cfg(target_arch = "x86_64")]
+mod jit_code_ranges {
+    use super::*;
+    use crate::modules::FhCodeRange;
+
+    /// Addresses that nothing maps: framehop reads no code for a JIT module, only its
+    /// `.eh_frame`, and the walk below reads only `STACK`.
+    const BASE: u64 = 0x40_0000_0000;
+
+    /// An `.eh_frame` with one FDE per `(start, len)`. In every FDE the CFA is `rsp + 16` and
+    /// the return address is at `CFA - 8`, so a frame unwound with these FDEs returns to
+    /// `[rsp + 8]`. A frame without them is unwound by a fallback rule, which does not.
+    fn eh_frame(fdes: &[(u64, u64)]) -> Vec<u8> {
+        let mut v = Vec::new();
+        // CIE: length 20, id 0, version 1, aug "zR", code_align 1, data_align -8, ra r16,
+        // aug len 1, R = absptr; DW_CFA_def_cfa rsp+8; DW_CFA_offset r16 at CFA-8; 1 nop.
+        v.extend_from_slice(&20u32.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v.extend_from_slice(&[1, b'z', b'R', 0, 1, 0x78, 16, 1, 0]);
+        v.extend_from_slice(&[0x0c, 7, 8, 0x80 | 16, 1, 0, 0]);
+        debug_assert_eq!(v.len(), 24);
+        for &(start, len) in fdes {
+            // FDE: length 24, CIE pointer, pc_begin and pc_range as absptr, aug len 0,
+            // DW_CFA_def_cfa_offset 16, 1 nop.
+            let cie_pointer = v.len() as u32 + 4;
+            v.extend_from_slice(&24u32.to_le_bytes());
+            v.extend_from_slice(&cie_pointer.to_le_bytes());
+            v.extend_from_slice(&start.to_le_bytes());
+            v.extend_from_slice(&len.to_le_bytes());
+            v.extend_from_slice(&[0, 0x0e, 16, 0]);
+        }
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v
+    }
+
+    /// The frame unwound with the FDEs above returns to this address.
+    const WITH_FDE: u64 = 0xbbbb;
+
+    /// The return address of a frame at `ip` whose stack holds `[0xaaaa, WITH_FDE]`, and
+    /// whose frame pointer is 0. Without the FDEs, the walk returns to 0xaaaa or ends.
+    fn return_address(ip: u64) -> u64 {
+        let stack = [0xaaaa_u64, WITH_FDE, 0, 0];
+        let (lo, hi) = (stack.as_ptr() as u64, stack.as_ptr() as u64 + 32);
+        let ctx = FhContext {
+            r: [ip, lo, 0, 0, 0],
+        };
+        let mut cur: FhCursor = unsafe { core::mem::zeroed() };
+        assert_eq!(cursor::cursor_init_bounds(&mut cur, &ctx, lo, hi), 0);
+        let (mut out_ip, mut out_sp) = (0, 0);
+        cursor::step(&mut cur, &mut out_ip, &mut out_sp);
+        assert_eq!(out_ip, ip);
+        cursor::step(&mut cur, &mut out_ip, &mut out_sp);
+        cursor::cursor_fini(&mut cur);
+        black_box(&stack);
+        out_ip
+    }
+
+    /// Object X has code at `x1` and `x2`; object Y's code lies between them.
+    fn check(register_x: impl Fn(&[u8]) -> i32, offset: u64) {
+        let (x1, y, x2) = (
+            BASE + offset,
+            BASE + offset + 0x5000,
+            BASE + offset + 0x9000,
+        );
+        let x = eh_frame(&[(x1, 0x100), (x2, 0x100)]);
+        let y_eh = eh_frame(&[(y, 0x100)]);
+        assert_eq!(register_x(&x), 0);
+        // A second registration of the same code fails and keeps the first.
+        assert!(register_x(&x) < 0);
+        assert_eq!(
+            crate::modules::register_jit_eh_frame(y_eh.as_ptr(), y_eh.len(), y, y + 0x100),
+            0
+        );
+        for ip in [x1 + 0x10, y + 0x10, x2 + 0x10] {
+            assert_eq!(return_address(ip), WITH_FDE, "frame at {ip:#x}");
+        }
+        // Deregistering X removes both of its ranges and leaves Y.
+        crate::modules::deregister_jit_eh_frame(x.as_ptr());
+        assert_ne!(return_address(x1 + 0x10), WITH_FDE);
+        assert_ne!(return_address(x2 + 0x10), WITH_FDE);
+        assert_eq!(return_address(y + 0x10), WITH_FDE);
+        crate::modules::deregister_jit(y);
+        assert_ne!(return_address(y + 0x10), WITH_FDE);
+    }
+
+    #[test]
+    fn explicit_ranges_do_not_cover_other_code() {
+        ensure_init();
+        check(
+            |x| {
+                let ranges = [
+                    FhCodeRange {
+                        lo: BASE + 0x9000,
+                        hi: BASE + 0x9100,
+                    },
+                    FhCodeRange {
+                        lo: BASE,
+                        hi: BASE + 0x100,
+                    },
+                ];
+                unsafe {
+                    crate::modules::register_jit_eh_frame_ranges(
+                        x.as_ptr(),
+                        x.len(),
+                        ranges.as_ptr(),
+                        ranges.len(),
+                    )
+                }
+            },
+            0,
+        );
+    }
+
+    #[test]
+    fn derived_ranges_do_not_cover_other_code() {
+        ensure_init();
+        check(
+            |x| crate::modules::register_jit_eh_frame_auto(x.as_ptr(), x.len()),
+            0x10_0000,
+        );
+    }
+
+    #[test]
+    fn fde_outside_every_range_is_rejected() {
+        ensure_init();
+        let lo = BASE + 0x20_0000;
+        let x = eh_frame(&[(lo, 0x100), (lo + 0x1000, 0x100)]);
+        let rc = crate::modules::register_jit_eh_frame(x.as_ptr(), x.len(), lo, lo + 0x100);
+        assert_eq!(rc, -5);
+        assert_ne!(return_address(lo + 0x10), WITH_FDE);
+    }
+}

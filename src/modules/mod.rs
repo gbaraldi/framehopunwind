@@ -40,8 +40,11 @@ mod pe;
 
 mod jit;
 
+#[cfg(test)]
+pub use jit::register_jit_eh_frame;
 pub use jit::{
-    deregister_jit, deregister_jit_eh_frame, register_jit_eh_frame, register_jit_eh_frame_auto,
+    deregister_jit, deregister_jit_eh_frame, register_jit_eh_frame_auto,
+    register_jit_eh_frame_ranges, FhCodeRange,
 };
 
 /// Result of enumerating the currently-loaded static modules (ELF/Windows).
@@ -57,8 +60,12 @@ pub struct EnumResult {
 struct Registry {
     /// `key -> fingerprint` of published static modules.
     static_mods: HashMap<u64, u64>,
-    jit_keys: HashSet<u64>,
-    /// Maps a JIT module's `.eh_frame` runtime address to its `text_lo` key, so callers
+    /// A JIT object's key (its lowest code address) -> the starts of its modules, one per
+    /// code range.
+    jit_objects: HashMap<u64, Vec<u64>>,
+    /// The starts of every JIT object's modules.
+    jit_starts: HashSet<u64>,
+    /// Maps a JIT object's `.eh_frame` runtime address to its key, so callers
     /// that only retain the eh_frame pointer (e.g. Julia's `deregister_eh_frames`) can
     /// deregister without recomputing the code range.
     jit_by_eh_frame: HashMap<u64, u64>,
@@ -81,7 +88,8 @@ struct Registry {
 static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
     Mutex::new(Registry {
         static_mods: HashMap::new(),
-        jit_keys: HashSet::new(),
+        jit_objects: HashMap::new(),
+        jit_starts: HashSet::new(),
         jit_by_eh_frame: HashMap::new(),
         jit_eh_frame_by_key: HashMap::new(),
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -241,7 +249,7 @@ fn apply_scan(reg: &mut Registry, res: EnumResult) {
         for k in &removed {
             // Don't remove a key that also belongs to a JIT module (keys are distinct in
             // practice, but be defensive).
-            if !reg.jit_keys.contains(k) {
+            if !reg.jit_starts.contains(k) {
                 unw.remove_module(*k);
             }
         }
@@ -356,7 +364,7 @@ pub(crate) fn image_removed(key: u64) {
     if reg.static_mods.remove(&key).is_none() {
         return;
     }
-    if reg.jit_keys.contains(&key) {
+    if reg.jit_starts.contains(&key) {
         return; // defensive: never drop a JIT module from the static path
     }
     state::with_writer(|unw| {
@@ -368,15 +376,23 @@ pub(crate) fn image_removed(key: u64) {
 // JIT modules.
 // ---------------------------------------------------------------------------
 
-/// Add a single already-built JIT module under `key` (== `text_lo` == `avma_range.start`),
-/// recording `eh_frame_addr` so it can later be deregistered by eh_frame pointer. Returns
-/// false, and changes nothing, if a module is already registered under `key`.
-pub(crate) fn add_jit_module(key: u64, eh_frame_addr: u64, module: Module<Bytes>) -> bool {
+/// Add a JIT object's already-built modules, one per code range, under `key` (its lowest
+/// code address), recording `eh_frame_addr` so it can later be deregistered by eh_frame
+/// pointer. All of them appear in one snapshot. Returns false, and changes nothing, if a
+/// module is already registered at the start of any of them.
+pub(crate) fn add_jit_object(key: u64, eh_frame_addr: u64, modules: Vec<Module<Bytes>>) -> bool {
     let mut reg = registry();
-    if !reg.jit_keys.insert(key) {
+    let starts: Vec<u64> = modules.iter().map(|m| m.avma_range().start).collect();
+    if starts.iter().any(|s| reg.jit_starts.contains(s)) {
         return false;
     }
-    state::with_writer(|unw| unw.add_module(module));
+    state::with_writer(|unw| {
+        for module in modules {
+            unw.add_module(module);
+        }
+    });
+    reg.jit_starts.extend(&starts);
+    reg.jit_objects.insert(key, starts);
     if let Some(prev_key) = reg.jit_by_eh_frame.insert(eh_frame_addr, key) {
         // That module can no longer be deregistered by this eh_frame address.
         reg.jit_eh_frame_by_key.remove(&prev_key);
@@ -394,26 +410,30 @@ fn forget_jit_eh_frame(reg: &mut Registry, key: u64) {
     }
 }
 
-/// Remove a JIT module keyed by `key`, with the registry lock already held. Keeping
-/// lookup and removal under one guard closes the lookup->remove TOCTOU window.
+/// Remove the JIT object keyed by `key` and all its modules, with the registry lock already
+/// held. Keeping lookup and removal under one guard closes the lookup->remove TOCTOU window.
 fn remove_jit_locked(reg: &mut Registry, key: u64) {
-    if !reg.jit_keys.contains(&key) {
+    let Some(starts) = reg.jit_objects.remove(&key) else {
         return;
-    }
+    };
     state::with_writer(|unw| {
-        unw.remove_module(key);
+        for start in &starts {
+            unw.remove_module(*start);
+        }
     });
-    reg.jit_keys.remove(&key);
+    for start in &starts {
+        reg.jit_starts.remove(start);
+    }
     forget_jit_eh_frame(reg, key);
 }
 
-/// Remove a JIT module keyed by `key` (== the `text_lo` used at registration).
+/// Remove the JIT object keyed by `key` (its lowest code address).
 pub(crate) fn remove_jit_module(key: u64) {
     let mut reg = registry();
     remove_jit_locked(&mut reg, key);
 }
 
-/// Remove a JIT module by the `.eh_frame` runtime address used at registration.
+/// Remove a JIT object by the `.eh_frame` runtime address used at registration.
 pub(crate) fn remove_jit_module_by_eh_frame(eh_frame_addr: u64) {
     let mut reg = registry();
     let key = match reg.jit_by_eh_frame.get(&eh_frame_addr) {
@@ -423,9 +443,9 @@ pub(crate) fn remove_jit_module_by_eh_frame(eh_frame_addr: u64) {
     remove_jit_locked(&mut reg, key);
 }
 
-/// Number of JIT modules currently registered (diagnostic).
+/// Number of JIT objects currently registered (diagnostic).
 pub(crate) fn jit_module_count() -> usize {
-    registry().jit_keys.len()
+    registry().jit_objects.len()
 }
 
 /// Cumulative count of failed JIT registrations (diagnostic).
