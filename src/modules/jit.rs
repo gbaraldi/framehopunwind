@@ -17,7 +17,9 @@
 //!     so the section base must be where the bytes actually live at runtime.
 //!
 //! The `.eh_frame` is read in place. The embedder deregisters the module before it frees
-//! the buffer, so only a wrong frame in a walk already in progress can reach a freed one.
+//! the buffer. A walk that began before that still has the module, so it can read a freed
+//! buffer if it reaches that code, through a wrong frame or because the code is still
+//! running.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
