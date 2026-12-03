@@ -923,3 +923,52 @@ fn slot_pool_grows_with_registered_threads() {
         state::release_slot(i, nonce);
     }
 }
+
+/// Unwind info that needs a register the context does not hold is not applied: the frame
+/// is unwound by frame pointer.
+#[cfg(unix)]
+#[test]
+fn unknown_register_falls_back_to_the_frame_pointer() {
+    use crate::api::{fh_cursor_fini, fh_cursor_init_bounds, fh_get_reg, fh_init, fh_step};
+
+    let (text_lo, caller_ip) = (0x33_0000_0000u64, 0x34_0000_0000u64);
+    // As `synthetic_eh_frame`, with an FDE that says: CFA = rbx + 16, return address at
+    // CFA - 8. On aarch64: CFA = x19 + 16, return address in lr.
+    #[cfg(target_arch = "x86_64")]
+    const REGS: [u8; 4] = [16, 3, 0x90, 1];
+    #[cfg(target_arch = "aarch64")]
+    const REGS: [u8; 4] = [30, 19, 0, 0];
+    let mut eh = Vec::new();
+    eh.extend_from_slice(&16u32.to_le_bytes());
+    eh.extend_from_slice(&0u32.to_le_bytes());
+    eh.extend_from_slice(&[1, b'z', b'R', 0, 0x01, 0x78, REGS[0], 0x01, 0x00, 0, 0, 0]);
+    eh.extend_from_slice(&28u32.to_le_bytes());
+    eh.extend_from_slice(&24u32.to_le_bytes());
+    eh.extend_from_slice(&text_lo.to_le_bytes());
+    eh.extend_from_slice(&0x100u64.to_le_bytes());
+    // DW_CFA_def_cfa reg 16, then DW_CFA_offset r16 1 on x86-64, padding.
+    eh.extend_from_slice(&[0, 0x0c, REGS[1], 16, REGS[2], REGS[3], 0, 0]);
+    eh.extend_from_slice(&0u32.to_le_bytes());
+
+    // A frame record at the frame pointer: the caller's, then the return address.
+    let stack = [0u64, 0, 0, caller_ip, 0, 0];
+    let sp = stack.as_ptr() as u64;
+    let ctx = FhContext {
+        r: [text_lo + 32, sp, sp + 16, 0, 0],
+    };
+    assert_eq!(fh_init(0), 0);
+    let text_hi = text_lo + 0x100;
+    assert_eq!(
+        crate::modules::register_jit_eh_frame(eh.as_ptr(), eh.len(), text_lo, text_hi),
+        0
+    );
+    // SAFETY: an all-zero cursor is the state before fh_cursor_init.
+    let mut cur: FhCursor = unsafe { core::mem::zeroed() };
+    assert_eq!(fh_cursor_init_bounds(&mut cur, &ctx, sp, sp + 48), 0);
+    let (mut ip, mut out_sp) = (0, 0);
+    assert_eq!(fh_step(&mut cur, &mut ip, &mut out_sp), 1);
+    fh_get_reg(&cur, &mut ip, &mut out_sp);
+    assert_eq!((ip, out_sp), (caller_ip, sp + 32));
+    fh_cursor_fini(&mut cur);
+    crate::modules::deregister_jit(text_lo);
+}

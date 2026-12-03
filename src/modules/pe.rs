@@ -1,8 +1,7 @@
 //! Windows PE static-module enumeration.
 //!
-//! `ExplicitModuleSectionInfo` cannot produce a framehop PE module (it has no
-//! `.pdata`/`.xdata`/`.rdata` arm), so we implement [`framehop::ModuleSectionInfo`]
-//! ourselves and return those sections. Init enumerates modules once with
+//! We implement [`framehop::ModuleSectionInfo`] ourselves and return the `.pdata`,
+//! `.xdata` and `.rdata` sections. Init enumerates modules once with
 //! `EnumProcessModules` + `GetModuleInformation`. After that, the DLL notifications
 //! (`LdrRegisterDllNotification`) keep the set current. The loaded notification runs after
 //! the image is mapped, before dynamic linking and its `DllMain`. The unloaded one runs

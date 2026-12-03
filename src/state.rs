@@ -349,8 +349,11 @@ pub fn acquire_snapshot(slot_idx: usize) -> *const Snapshot {
         // share one total order, so the recheck load MUST be SeqCst (Acquire is too weak
         // on weakly-ordered hardware such as aarch64 — it would not order against the
         // writer's swap, admitting a use-after-free).
-        if CURRENT.load(Ordering::SeqCst) == p {
-            return p as *const Snapshot;
+        // Return the pointer of this load: if the snapshot that the first load saw was
+        // freed and another was allocated at its address, this one points to the new one.
+        let current = CURRENT.load(Ordering::SeqCst);
+        if current == p {
+            return current as *const Snapshot;
         }
         // Otherwise a writer swapped; retry against the new current.
     }
