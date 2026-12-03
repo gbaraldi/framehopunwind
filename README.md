@@ -15,7 +15,7 @@ A cursor-based unwinding API mirroring the subset of libunwind Julia uses, plus 
 | `unw_init_local` / `unw_init_local2` | `fh_cursor_init` |
 | *(no equivalent; sampler / task-stack path)* | `fh_cursor_init_bounds` |
 | `unw_get_reg(IP/SP)` + `unw_step` | `fh_step` (output-then-advance) |
-| `_U_dyn_register` / `RtlAddFunctionTable` | `fh_register_jit` / `fh_register_jit_auto` |
+| `_U_dyn_register` / `RtlAddFunctionTable` | `fh_register_jit_ranges` / `fh_register_jit_auto` |
 | `_U_dyn_cancel` / `RtlDeleteFunctionTable` | `fh_deregister_jit` / `fh_deregister_jit_eh_frame` |
 
 See [`include/framehopunwind.h`](include/framehopunwind.h) for the full, documented surface.
@@ -83,7 +83,8 @@ framehop is x86_64 + aarch64 only, and its PE backend is x86_64-only.
 * **Module list** (`src/modlist.rs`): modules are kept in reference-counted chunks, so the clone for each change copies chunk pointers and the modules of one chunk, or of two when a removal joins them. A walk finds the module of each frame there and unwinds it with framehop's `Unwinder::unwind_frame_with_module`.
 * **Cache lifetime**: framehop keys cached rules by module, with keys that are never reused. Cursors may retain their caches across arbitrarily many snapshots without periodic sweeps or reader-side resets.
 * **In-place bytes**: the unwind sections and code of loaded objects (`.eh_frame`, `__unwind_info`, `__TEXT`, `.pdata`, …) are read where the loader mapped them, and a JIT module's `.eh_frame` where the embedder registered it. Nothing is copied (see Module lifetime).
-* **JIT `.eh_frame` mapping** (the correctness crux, verified against framehop 0.17 + gimli 0.33): `base_svma == base_avma == text_lo`, and `eh_frame_svma.start` is set to the **runtime** address of the eh_frame buffer so gimli resolves `DW_EH_PE_pcrel` `pc_begin` correctly.
+* **JIT `.eh_frame` mapping** (the correctness crux, verified against framehop 0.17 + gimli 0.33): `base_svma == base_avma ==` the object's lowest code address, and `eh_frame_svma.start` is set to the **runtime** address of the eh_frame buffer so gimli resolves `DW_EH_PE_pcrel` `pc_begin` correctly.
+* **JIT code ranges**: a JIT object becomes one module per range of its code, so a range never covers another object's code. `fh_register_jit_ranges` takes the ranges from the caller; `fh_register_jit_auto` uses the ranges that the FDEs cover, split at every gap. Every FDE must lie in a range.
 
 ## Build
 
@@ -100,7 +101,7 @@ What it changes:
 
 * `julia_internal.h` — under `JL_USE_FRAMEHOP`, `bt_cursor_t` becomes `fh_cursor`; `bt_context_t` stays `unw_context_t` (== `ucontext_t`), so `jl_to_bt_context`, longjmp simulation, and thread-suspend all keep working, and **libunwind stays linked** for `task.c` context switching and proc-info lookup.
 * `stackwalk.c` — `jl_unw_init` converts the `ucontext_t` to framehop registers; `jl_unw_step` calls `fh_step`; a `jl_unw_fini` macro releases the cursor slot at each call site.
-* `debuginfo.cpp` — `register_eh_frames` additionally calls `fh_register_jit` (alongside the existing `__register_frame` + `_U_dyn_register`); `deregister_eh_frames` calls `fh_deregister_jit_eh_frame`.
+* `jitlayers.cpp` — a JITLink plugin registers each linked object with `fh_register_jit_ranges`, passing the `.eh_frame` and the address range of each executable section, and deregisters it with `fh_deregister_jit_eh_frame` before its memory is released. `register_eh_frames` keeps the existing `__register_frame` + `_U_dyn_register` registration.
 * `init.c` / `threading.c` — `fh_init(0)` at startup and `fh_thread_register()` per thread.
 * `dlload.c` — `fh_modules_refresh()` after a successful `dlopen` and after `dlclose`.
 

@@ -38,7 +38,7 @@ static ALLOCATOR: CheckedAllocator = CheckedAllocator;
 
 extern "C" {
     fn fh_init(slots: usize) -> i32;
-    fn fh_register_jit(eh: *const u8, len: usize, lo: u64, hi: u64) -> i32;
+    fn fh_register_jit_ranges(eh: *const u8, len: usize, ranges: *const [u64; 2], n: usize) -> i32;
     fn fh_deregister_jit(lo: u64);
     fn fh_cursor_init_bounds(cur: *mut [u64; 8], ctx: *const [u64; 5], lo: u64, hi: u64) -> i32;
     fn fh_step(cur: *mut [u64; 8], ip: *mut u64, sp: *mut u64) -> i32;
@@ -84,7 +84,10 @@ fn active_cursor_survives_generation_wrap_without_stale_rules_or_allocation() {
     let (mut ip, mut out_sp) = (0, 0);
     unsafe {
         assert_eq!(fh_init(1), 0);
-        assert_eq!(fh_register_jit(old.as_ptr(), old.len(), PC, PC + 0x100), 0);
+        assert_eq!(
+            fh_register_jit_ranges(old.as_ptr(), old.len(), &[PC, PC + 0x100], 1),
+            0
+        );
         assert_eq!(fh_cursor_init_bounds(&mut cur, &ctx, sp, sp + 32), 0);
         assert_eq!(fh_step(&mut cur, &mut ip, &mut out_sp), 1);
         fh_get_reg(&cur, &mut ip, &mut out_sp);
@@ -94,7 +97,10 @@ fn active_cursor_survives_generation_wrap_without_stale_rules_or_allocation() {
         // Each replacement removes and adds a module: 65536 mutations total.
         for _ in 0..32768 {
             fh_deregister_jit(PC);
-            assert_eq!(fh_register_jit(new.as_ptr(), new.len(), PC, PC + 0x100), 0);
+            assert_eq!(
+                fh_register_jit_ranges(new.as_ptr(), new.len(), &[PC, PC + 0x100], 1),
+                0
+            );
         }
         fh_get_reg(&cur, &mut ip, &mut out_sp);
         assert_eq!(ip, stack[0]); // the live cursor still owns the old snapshot
