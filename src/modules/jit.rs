@@ -87,8 +87,8 @@ pub fn register_jit_eh_frame(
         ..Default::default()
     };
 
-    // framehop keeps the name only for debugging, and every module-list update clones every
-    // module's name; an empty one costs no allocation, which matters with many JIT modules.
+    // framehop keeps the name only for debugging, and a module-list update clones the names
+    // of the modules in the chunk it changes; an empty one costs no allocation.
     let module = Module::new(
         String::new(),
         Range {

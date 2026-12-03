@@ -77,7 +77,7 @@ pub fn is_trampoline(ip: u64) -> bool {
     TRAMPOLINE.get().is_some_and(|&t| t != 0 && t == ip)
 }
 
-/// Restore the interrupted sp, fp and lr from the `rt_sigframe` at `regs.sp()`, and return
+/// Replace `regs` with the interrupted sp, fp and lr from the `rt_sigframe` at `regs.sp()`, and return
 /// the interrupted pc. Async-signal-safe.
 pub fn restore<F>(regs: &mut UnwindRegsAarch64, read_stack: &mut F) -> Option<u64>
 where
@@ -89,8 +89,8 @@ where
     let lr = field(SIGCONTEXT_REGS + 30 * 8)?;
     let sp = field(SIGCONTEXT_SP)?;
     let pc = field(SIGCONTEXT_PC)?;
-    regs.set_fp(fp);
-    regs.set_lr(lr);
-    regs.set_sp(sp);
+    // New registers: what the walk knew about the handler's callee-saved registers and
+    // stack pointer does not hold for the interrupted code.
+    *regs = UnwindRegsAarch64::new_with_ptr_auth_mask(regs.lr_mask(), lr, sp, fp);
     Some(pc)
 }

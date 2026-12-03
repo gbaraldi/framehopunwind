@@ -320,6 +320,8 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
 
     // Disjoint field borrows of `*inner`: cur_addr (Copy), &mut regs, &mut cache.
     let cur_addr = inner.cur_addr;
+    #[cfg(target_arch = "aarch64")]
+    let (lr, sp, fp) = (inner.regs.lr(), inner.regs.sp(), inner.regs.fp());
     // SAFETY: a snapshot's id is not 0 and no other snapshot has it.
     let module = unsafe {
         inner
@@ -333,6 +335,29 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
         &mut inner.cache,
         &mut read_stack,
     );
+
+    // A context holds only the pc, sp, fp and lr, so unwind info that computes the frame
+    // from another register cannot be applied to the first frames. Unwind such a frame by
+    // frame pointer instead. On x86-64, framehop does that itself.
+    #[cfg(target_arch = "aarch64")]
+    let result = match result {
+        Err(framehop::Error::RegisterValueUnknown) => {
+            inner.regs = framehop::aarch64::UnwindRegsAarch64::new_with_ptr_auth_mask(
+                inner.regs.lr_mask(),
+                lr,
+                sp,
+                fp,
+            );
+            UnwinderNative::<state::Bytes>::unwind_frame_with_module(
+                None,
+                cur_addr,
+                &mut inner.regs,
+                &mut inner.cache,
+                &mut read_stack,
+            )
+        }
+        result => result,
+    };
 
     match result {
         // After a signal frame the address is an instruction pointer: the caller stopped
