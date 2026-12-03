@@ -44,7 +44,6 @@ static ALLOCATOR: CheckedAllocator = CheckedAllocator;
 
 extern "C" {
     fn fh_init(slots: usize) -> i32;
-    fn fh_thread_register();
     fn fh_capture_context(ctx: *mut [u64; 5]);
     fn fh_cursor_init(
         cur: *mut [u64; 8],
@@ -91,7 +90,6 @@ fn cold_walk_reaches_the_thread_entry_without_allocating() {
     let (mut lo, mut hi) = (0usize, 0usize);
     unsafe {
         assert_eq!(fh_init(1), 0);
-        fh_thread_register();
         GetCurrentThreadStackLimits(&mut lo, &mut hi);
     }
     let kernel32 = module_range(c"kernel32.dll");

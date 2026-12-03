@@ -40,7 +40,6 @@ int main(void)
     if (!fh_supported()) { printf("framehop not supported on this target; skipping\n"); return 0; }
 
     if (fh_init(0) != 0) { fprintf(stderr, "fh_init failed\n"); return 1; }
-    fh_thread_register();
 
     level_a();
 

@@ -43,7 +43,7 @@ mod modlist;
 mod modules;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod sigreturn;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod stackbounds;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod state;
@@ -121,13 +121,6 @@ mod api {
     #[cfg(not(all(panic = "abort", unix)))]
     fn install_panic_hook() {}
 
-    /// Capture per-thread state needed off the signal path: preallocated stack bounds.
-    /// Call once per thread that will be unwound (profiled), before any sampling.
-    #[no_mangle]
-    pub extern "C" fn fh_thread_register() {
-        crate::stackbounds::register_current_thread();
-    }
-
     /// Re-scan loaded modules. A walk uses the set of loaded objects as of the last call.
     /// Call after every `dlopen` and `dlclose`. JIT modules are unaffected. May be called
     /// while the loader lock is held. Not async-signal-safe. On macOS and Windows this call
@@ -193,8 +186,8 @@ mod api {
     ///
     /// The walk reads the stack only in `[stack_lo, stack_hi)` and
     /// `[stack_lo2, stack_hi2)`. Pass the exact range of the stack `ctx` is on, which makes
-    /// the reads fault-free; an empty first range falls back to the calling thread's
-    /// registered bounds, or a window above the context's sp. The second range is for a
+    /// the reads fault-free; an empty first range selects a window above the context's
+    /// sp. The second range is for a
     /// context on a signal handler's alternate stack: pass that stack first and the stack
     /// the signal interrupted second. An empty second range is ignored.
     #[no_mangle]
@@ -326,8 +319,6 @@ mod api_stub {
     pub extern "C" fn fh_init(_num_slots: usize) -> c_int {
         -1
     }
-    #[no_mangle]
-    pub extern "C" fn fh_thread_register() {}
     #[no_mangle]
     pub extern "C" fn fh_modules_refresh() {}
     #[no_mangle]

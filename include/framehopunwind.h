@@ -12,9 +12,8 @@
  *     read a value and are safe there too.
  *
  *   * Mutating path (NOT async-signal-safe): every other entry point. fh_init, fh_fini,
- *     fh_thread_register, fh_modules_refresh, fh_register_jit*, fh_deregister_jit*,
- *     fh_jit_module_count, fh_slot_pool_create, and fh_cursor_init, which may add slots
- *     for the walk. Call off the signal path (startup, dlopen, JIT compile, a walk
+ *     fh_modules_refresh, fh_register_jit*, fh_deregister_jit*, fh_jit_module_count,
+ *     fh_slot_pool_create, and fh_cursor_init, which may add slots for the walk. Call off the signal path (startup, dlopen, JIT compile, a walk
  *     outside a signal handler). They need no exclusion from concurrent walks.
  *
  * ---------------------------------------------------------------------------
@@ -23,14 +22,11 @@
  * fh_step reads the target's live stack. The read is bounds-checked, but it is
  * fault-*bounded*, not fault-free: with only the sp-derived fallback window the window
  * can include unmapped pages, so a corrupt stack / bad unwind info can still make the
- * read hit a SIGSEGV. To make reads fault-free, give the walk exact mapped bounds:
- *   - same-thread walks on the thread's own pthread stack: call fh_thread_register on
- *     that thread beforehand (records its pthread stack bounds in TLS);
- *   - cross-thread walks (a sampler unwinding a suspended target) or walks over an
- *     embedder-managed stack (e.g. a Julia task stack): the registered bounds CANNOT
- *     apply — pass the target's stack range to fh_cursor_init instead, or to
- *     fh_cursor_init_no_alloc while the target is suspended.
- * With exact bounds, out-of-stack addresses become a clean end-of-stack instead of a
+ * read hit a SIGSEGV. To make reads fault-free, pass the exact mapped range of the stack
+ * the walk starts on to fh_cursor_init, or to fh_cursor_init_no_alloc while a target
+ * thread is suspended: the current thread's stack, a suspended thread's stack, or an
+ * embedder-managed stack such as a Julia task stack. With exact
+ * bounds, out-of-stack addresses become a clean end-of-stack instead of a
  * fault. This crate does NOT install its own SIGSEGV handler (it would conflict with the
  * embedder's, e.g. Julia's).
  *
@@ -85,13 +81,6 @@
  * destructors. The read path holds no allocations or locks, but some of framehop's frames
  * hold values with trivial destructors, so the longjmp path is best-effort. Exact stack
  * bounds keep stack reads from faulting.
- *
- * fh_thread_register records the calling thread's stack bounds in thread-local storage.
- * An init call with an empty first stack range reads them. A thread's first access to
- * that storage can allocate (dyld lazy TLV on macOS, __tls_get_addr on ELF), so a thread
- * that makes such a call in a signal handler, or while it has suspended another thread,
- * must have called fh_thread_register before. This is the thread that runs the walk, not
- * the thread it walks. An init call with a non-empty first range does not read them.
  *
  * A cursor owns a pooled slot (a preallocated unwind cache) from its init call until
  * fh_cursor_fini. fh_cursor_init takes the slot from the shared pool, and adds 8 slots to
@@ -172,10 +161,6 @@ int fh_supported(void);
  * Call once at startup. A later call can add slots to the pool, never remove them. */
 int fh_init(size_t num_slots);
 
-/* Record the calling thread's stack bounds, for the walks this thread starts with an
- * empty first stack range. Call once on each such thread, outside a signal handler. */
-void fh_thread_register(void);
-
 /* Re-scan loaded modules. A walk uses the set of loaded objects as of the last call. Call
  * after every dlopen and dlclose (obligation 6), where the mutating path is permitted
  * (obligations 3 and 4). JIT modules are unaffected. If a scan fails, the set stays as it
@@ -224,8 +209,7 @@ void fh_context_from_thread_state(fh_context *ctx, const void *thread_state);
  * The walk reads the stack only in [stack_lo, stack_hi) and [stack_lo2, stack_hi2). A
  * range with lo >= hi is empty. Pass the exact range of the stack *ctx is on, which makes
  * the reads fault-free; it is not checked against the context's sp. An empty first range
- * falls back to the calling thread's fh_thread_register bounds if they contain the sp,
- * else to the 16 MiB from its page up. The second range is for a context on a signal handler's
+ * selects the 16 MiB from the page of the context's sp up. The second range is for a context on a signal handler's
  * alternate stack: pass that stack first and the stack the signal interrupted second, so
  * the walk continues past the signal frame. An empty second range is ignored. */
 int fh_cursor_init(fh_cursor *cur, const fh_context *ctx,
@@ -238,8 +222,8 @@ int fh_cursor_init(fh_cursor *cur, const fh_context *ctx,
 int fh_slot_pool_create(size_t num_slots);
 
 /* Like fh_cursor_init, but the walk takes a slot of `pool` and returns -1 if they are
- * all busy, or if `pool` is not a pool fh_slot_pool_create returned. Async-signal-safe,
- * given the fh_thread_register rule above for an empty first range. Size a pool for the
+ * all busy, or if `pool` is not a pool fh_slot_pool_create returned. Async-signal-safe.
+ * Size a pool for the
  * cursors that can be open on it at once: one slot serves walks that a lock serializes. */
 int fh_cursor_init_no_alloc(fh_cursor *cur, const fh_context *ctx,
                             uint64_t stack_lo, uint64_t stack_hi,
