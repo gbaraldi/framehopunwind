@@ -269,7 +269,8 @@ mod api {
 
     /// Register a JIT module from a live `.eh_frame` buffer covering code in
     /// `[text_lo, text_hi)`. The buffer must stay readable and unchanged until the module is
-    /// deregistered. Returns 0 on success, `<0` on bad arguments. Not async-signal-safe.
+    /// deregistered and no walk is unwinding that code. Returns 0 on success, `<0` on bad
+    /// arguments or if a module is already registered at `text_lo`. Not async-signal-safe.
     #[no_mangle]
     pub extern "C" fn fh_register_jit(
         eh_frame: *const u8,

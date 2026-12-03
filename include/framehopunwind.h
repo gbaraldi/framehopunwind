@@ -69,8 +69,8 @@
  * set, and frames in newly loaded objects are unwound by frame pointer. On macOS, and on
  * Windows when it accepts this library's DLL notifications, the loader also notifies this
  * library of every load and unload: an object's module is removed before the object is
- * unmapped, and fh_modules_refresh has no effect. Once process shutdown has begun
- * (ExitProcess), Windows no longer updates the set.
+ * unmapped, and fh_modules_refresh only repeats an initial scan that failed. Once process
+ * shutdown has begun (ExitProcess), Windows no longer updates the set.
  *
  * Unloading can make a walk fault. Removing a module does not wait for walks in progress,
  * so a walk that reaches a wrong frame can read an unloaded object or a freed JIT buffer.
@@ -186,7 +186,8 @@ void fh_fini(void);
 
 /* Diagnostics: number of JIT modules currently registered, and the cumulative count of
  * failed JIT registrations (bad arguments or unparsable .eh_frame — such code falls back
- * to frame-pointer stepping). Useful for asserting in embedder tests that registration
+ * to frame-pointer stepping — or a text_lo that is already registered, which keeps the
+ * earlier module). Useful for asserting in embedder tests that registration
  * is actually happening. Not async-signal-safe (takes the registry lock). */
 size_t fh_jit_module_count(void);
 size_t fh_jit_register_failures(void);
@@ -246,7 +247,9 @@ void fh_cursor_fini(fh_cursor *cur);
 
 /* Register a JIT module from a live .eh_frame buffer (DWARF platforms: Linux/FreeBSD/
  * macOS) covering code in [text_lo, text_hi). The buffer must stay readable and
- * unchanged until the module is deregistered. Returns 0 on success, <0 on bad arguments. */
+ * unchanged until the module is deregistered and no walk is unwinding that code
+ * (obligation 6). Returns 0 on success, <0 on bad arguments or if a module is already
+ * registered at text_lo. */
 int fh_register_jit(const uint8_t *eh_frame, size_t eh_frame_len,
                     uint64_t text_lo, uint64_t text_hi);
 
