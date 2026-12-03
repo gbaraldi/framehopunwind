@@ -17,13 +17,13 @@
 //! # Fault & slot-lifetime contract
 //!
 //! `fh_step`'s stack reads are bounds-checked but only *fault-bounded*: with the
-//! sp-derived fallback window (a thread that did not call `fh_thread_register`) a bad
-//! address can still hit `SIGSEGV`. We deliberately do **not** install a `SIGSEGV` handler
-//! (it would conflict with the embedder's). Three consequences the caller must respect:
+//! sp-derived fallback window (a walk without explicit bounds) a bad address can still hit
+//! `SIGSEGV`. We deliberately do **not** install a `SIGSEGV` handler (it would conflict
+//! with the embedder's). Three consequences the caller must respect:
 //!
-//!  1. To make reads fault-free, give every walk exact mapped bounds (register the thread,
-//!     or pass the target's stack range to [`cursor_init_bounds`]); out-of-stack reads
-//!     then become a clean end-of-stack instead of a fault.
+//!  1. To make reads fault-free, give every walk exact mapped bounds (pass the stack's
+//!     range to [`cursor_init_bounds`]); out-of-stack reads then become a clean
+//!     end-of-stack instead of a fault.
 //!  2. Recovering from a faulting read by `longjmp`ing out of `fh_step` (Julia's
 //!     `jl_set_safe_restore`) crosses this library's Rust frames — defined only while
 //!     they hold no pending destructors (RFC 2945). The read path is kept
@@ -99,27 +99,22 @@ impl FhCursor {
 /// Compute the effective stack-read window for a walk starting at `sp`, when the caller
 /// did not pass explicit bounds.
 ///
-/// Prefer the thread's registered bounds — but note these are the *current* (unwinding)
-/// thread's pthread-stack bounds, so they only apply to same-thread walks whose sp is on
-/// that stack; a cross-thread walk (sampler unwinding a suspended target) or a walk over
-/// an embedder-managed stack (e.g. a Julia task stack) never matches and takes the
-/// fallback. Callers that know the target's exact stack range should pass it to
-/// [`cursor_init_bounds`] instead, which both covers those cases and makes the reads
-/// fault-free. The fallback is a *bounded* window above the starting sp (the stack grows
-/// downward, so callers' frames are at higher addresses): it caps how far a stray pointer
-/// can stray but does NOT guarantee fault-freedom (the window may include unmapped pages
-/// past the real stack top), so a faulting read is still possible and the embedder must
-/// catch SIGSEGV (Julia uses `jl_set_safe_restore`). The fallback span is kept near a
-/// typical `RLIMIT_STACK` rather than wide.
+/// The window is derived from `sp` alone. It deliberately does not look up the current
+/// thread's stack: that needs thread-local storage, whose first access on a thread can
+/// allocate when this library was loaded with `dlopen` (`__tls_get_addr`, or dyld's lazy
+/// TLV on macOS), and the read path must not allocate. Callers that know the stack's exact
+/// range pass it to [`cursor_init_bounds`], which makes the reads fault-free.
+///
+/// The window is *bounded* above the starting sp (the stack grows downward, so callers'
+/// frames are at higher addresses): it caps how far a stray pointer can stray but does NOT
+/// guarantee fault-freedom (the window may include unmapped pages past the real stack
+/// top), so a faulting read is still possible and the embedder must catch SIGSEGV (Julia
+/// uses `jl_set_safe_restore`). The span is kept near a typical `RLIMIT_STACK` rather than
+/// wide.
 fn stack_window(sp: u64) -> (u64, u64) {
     const FALLBACK_SPAN: u64 = 16 * 1024 * 1024; // 16 MiB above sp (~typical RLIMIT_STACK)
-    let (lo, hi) = crate::stackbounds::current();
-    if lo != 0 && hi != 0 && sp >= lo && sp < hi {
-        (lo, hi)
-    } else {
-        let lo = sp & !0xfff; // page-align down
-        (lo, lo.saturating_add(FALLBACK_SPAN))
-    }
+    let lo = sp & !0xfff; // page-align down
+    (lo, lo.saturating_add(FALLBACK_SPAN))
 }
 
 /// Initialize `*cur` to unwind starting from `*ctx`. Async-signal-safe.
@@ -132,11 +127,10 @@ pub fn cursor_init(cur: *mut FhCursor, ctx: *const FhContext) -> c_int {
 }
 
 /// Like [`cursor_init`], but with an explicit stack-read window `[stack_lo, stack_hi)`
-/// for the walk. Pass the *target* thread's (or task's) exact stack range when unwinding
-/// a context that is not the current thread's — the per-thread registered bounds cannot
-/// cover that case — which makes the stack reads fault-free. Passing `0, 0` (or an empty
-/// range) falls back to the registered-bounds / sp-window heuristic. Async-signal-safe
-/// (explicit bounds skip even the thread-local lookup).
+/// for the walk. Pass the exact range of the stack the context is on — the current
+/// thread's, another thread's, or an embedder-managed one — which makes the stack reads
+/// fault-free. Passing `0, 0` (or an empty range) falls back to the sp-derived window (see
+/// [`stack_window`]). Async-signal-safe.
 pub fn cursor_init_bounds(
     cur: *mut FhCursor,
     ctx: *const FhContext,
@@ -181,7 +175,7 @@ pub fn cursor_init_bounds2(
 
     let sp0 = arch::context_sp(&ctx);
     let (lo, hi) = if stack_lo < stack_hi {
-        (stack_lo, stack_hi) // explicit, trusted verbatim; no TLS touched
+        (stack_lo, stack_hi) // explicit, trusted verbatim
     } else {
         stack_window(sp0)
     };
@@ -310,8 +304,8 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
         if !(in_window || in_window2) || (addr & 0x7) != 0 {
             return Err(());
         }
-        // SAFETY: addr is within the thread's stack window and 8-aligned. With exact
-        // registered bounds this never faults; with the fallback window a residual fault is
+        // SAFETY: addr is within the walk's stack window and 8-aligned. With exact
+        // bounds this never faults; with the fallback window a residual fault is
         // possible and is the embedder's SIGSEGV handler's responsibility.
         Ok(unsafe { core::ptr::read_volatile(addr as *const u64) })
     };

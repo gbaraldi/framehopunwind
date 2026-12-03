@@ -8,8 +8,8 @@
  *   * Read path (async-signal-safe): fh_capture_context, fh_context_from_ucontext,
  *     fh_cursor_init, fh_step, fh_get_reg, fh_cursor_fini. Safe to call from a signal
  *     handler / profiler sampler. No allocation, no locks, no free. NOTE: fh_step reads
- *     target stack memory and, unless exact thread stack bounds were registered via
- *     fh_thread_register, the read is fault-*bounded* not fault-free; the embedder MUST
+ *     target stack memory and, unless exact stack bounds are passed to
+ *     fh_cursor_init_bounds, the read is fault-*bounded* not fault-free; the embedder MUST
  *     install a SIGSEGV handler (Julia uses jl_set_safe_restore) to survive a bad read.
  *
  *   * Mutating path (NOT async-signal-safe): fh_init, fh_thread_register,
@@ -22,13 +22,10 @@
  * fh_step reads the target's live stack. The read is bounds-checked, but it is
  * fault-*bounded*, not fault-free: with only the sp-derived fallback window the window
  * can include unmapped pages, so a corrupt stack / bad unwind info can still make the
- * read hit a SIGSEGV. To make reads fault-free, give the walk exact mapped bounds:
- *   - same-thread walks on the thread's own pthread stack: call fh_thread_register on
- *     that thread beforehand (records its pthread stack bounds in TLS);
- *   - cross-thread walks (a sampler unwinding a suspended target) or walks over an
- *     embedder-managed stack (e.g. a Julia task stack): the registered bounds CANNOT
- *     apply — pass the target's stack range to fh_cursor_init_bounds instead.
- * With exact bounds, out-of-stack addresses become a clean end-of-stack instead of a
+ * read hit a SIGSEGV. To make reads fault-free, pass the exact mapped range of the stack
+ * the walk starts on to fh_cursor_init_bounds: the current thread's stack, a suspended
+ * thread's stack, or an embedder-managed stack such as a Julia task stack. With exact
+ * bounds, out-of-stack addresses become a clean end-of-stack instead of a
  * fault. This crate does NOT install its own SIGSEGV handler (it would conflict with the
  * embedder's, e.g. Julia's).
  *
@@ -83,12 +80,6 @@
  * destructors. The read path holds no allocations or locks, but some of framehop's frames
  * hold values with trivial destructors, so the longjmp path is best-effort. Exact stack
  * bounds keep stack reads from faulting.
- *
- * fh_thread_register also pre-faults this library's thread-local storage. Any thread
- * that will RUN the unwinder (including sampler/listener threads that only ever unwind
- * *other* threads) must call it once off the signal/suspend path: the first TLS access
- * from a thread can otherwise allocate (dyld lazy TLV on macOS, __tls_get_addr on ELF)
- * at exactly the wrong moment.
  *
  * A cursor owns a pooled slot (a preallocated unwind cache) from fh_cursor_init until
  * fh_cursor_fini. The pool starts at fh_init's num_slots and grows by two slots for
@@ -167,9 +158,8 @@ int fh_supported(void);
  * currently-loaded modules. Idempotent. Returns 0 on success. Call once at startup. */
 int fh_init(size_t num_slots);
 
-/* Capture per-thread state needed off the signal path (stack bounds), and grow the slot
- * pool by two slots. Call once per thread that will be unwound/profiled, before any
- * sampling. */
+/* Grow the slot pool by two slots. Call once per thread that will be unwound or will run
+ * the unwinder, before any sampling. */
 void fh_thread_register(void);
 
 /* Re-scan loaded modules. A walk uses the set of loaded objects as of the last call. Call
@@ -214,11 +204,10 @@ void fh_context_from_thread_state(fh_context *ctx, const void *thread_state);
 int fh_cursor_init(fh_cursor *cur, const fh_context *ctx);
 
 /* Like fh_cursor_init, with an explicit stack-read window [stack_lo, stack_hi) for the
- * walk. Pass the *target* thread's (or task's) exact stack range when unwinding a context
- * captured from another thread (suspended-target sampler) or running on an
- * embedder-managed stack — the fh_thread_register bounds only ever cover the *current*
- * thread's own pthread stack — which makes the stack reads fault-free. Passing 0, 0 (or
- * an empty range) falls back to the registered-bounds / sp-window heuristic. */
+ * walk. Pass the exact range of the stack the context is on (the current thread's, another
+ * thread's, or an embedder-managed stack), which makes the stack reads fault-free. Passing
+ * 0, 0 (or an empty range) selects the window that fh_cursor_init uses, derived from the
+ * context's stack pointer. */
 int fh_cursor_init_bounds(fh_cursor *cur, const fh_context *ctx,
                           uint64_t stack_lo, uint64_t stack_hi);
 

@@ -1,29 +1,12 @@
-//! Per-thread stack bounds, used to keep the stack-memory reader from dereferencing
-//! wild pointers during unwinding.
-//!
-//! Captured **off** the signal path (in `fh_thread_register`) via the platform's pthread
-//! stack-introspection APIs, and stored in a thread-local that the signal-path reader
-//! consults. If a thread was never registered, the reader falls back to a window derived
-//! from the starting stack pointer (see `cursor`).
+//! The current thread's stack bounds, from the platform's pthread stack-introspection APIs.
+//! Test-only: tests pass the real stack range of the thread to `cursor_init_bounds`. The
+//! library does not look up stack bounds itself (see `cursor::stack_window`).
 
-use core::cell::Cell;
-
-thread_local! {
-    /// `(lo, hi)` half-open range of this thread's usable stack, or `(0, 0)` if unknown.
-    static BOUNDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
-}
-
-/// Return the registered `(lo, hi)` bounds for the current thread, or `(0, 0)`.
-/// Reading an already-initialized thread-local is async-signal-safe.
-#[inline]
-pub fn current() -> (u64, u64) {
-    BOUNDS.with(|b| b.get())
-}
-
-/// Capture and cache the current thread's stack bounds. Off the signal path.
-pub fn register_current_thread() {
-    let (lo, hi) = unsafe { query_bounds() };
-    BOUNDS.with(|b| b.set((lo, hi)));
+/// The current thread's usable stack range `(lo, hi)`, or `(0, 0)` if it cannot be
+/// determined.
+pub fn current_thread() -> (u64, u64) {
+    // SAFETY: plain pthread queries about the calling thread.
+    unsafe { query_bounds() }
 }
 
 /// Query the OS for the current thread's usable stack range. Returns `(0, 0)` if it
@@ -81,8 +64,6 @@ unsafe fn query_bounds() -> (u64, u64) {
 
 #[cfg(not(unix))]
 unsafe fn query_bounds() -> (u64, u64) {
-    // Windows: the sampler unwinds a *different* (suspended) thread, so current-thread
-    // TIB bounds would never match the walk's sp; callers should use
-    // fh_cursor_init_bounds instead. Return unknown (registration still pre-faults TLS).
+    // Windows: unknown. The tests that need bounds are Unix-only.
     (0, 0)
 }
