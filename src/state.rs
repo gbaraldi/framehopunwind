@@ -3,7 +3,7 @@
 //!
 //! # Concurrency model
 //!
-//! The set of modules (the framehop [`Unwinder`]) changes over time as code is JIT
+//! The set of modules (a [`ModuleList`]) changes over time as code is JIT
 //! compiled and shared objects are loaded/unloaded. Writers (JIT registration, dlopen
 //! refresh) run **off** the signal path, may allocate and take a mutex among
 //! themselves, and publish a brand-new immutable [`Snapshot`] via an atomic pointer.
@@ -25,10 +25,9 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use framehop::{
-    CacheNative, FrameAddress, MustNotAllocateDuringUnwind, UnwindRegsNative, Unwinder,
-    UnwinderNative,
-};
+use framehop::{CacheNative, FrameAddress, MustNotAllocateDuringUnwind, UnwindRegsNative};
+
+use crate::modlist::{ModuleList, ModuleMemo};
 
 /// Unwind-section and code bytes. A loaded object's are read in place (`Mapped`) and are
 /// valid only while the object stays mapped (see "Module lifetime" in the header). A JIT
@@ -55,21 +54,24 @@ impl Default for Bytes {
     }
 }
 
-/// The native-arch framehop unwinder, using the allocation-free unwind policy.
-pub type Unw = UnwinderNative<Bytes, MustNotAllocateDuringUnwind>;
-/// The native-arch framehop cache, preallocated per slot.
+/// The module set that walks look addresses up in.
+pub type Unw = ModuleList;
+/// The native-arch framehop cache, preallocated per slot. It does not allocate during
+/// unwinding.
 pub type Cache = CacheNative<MustNotAllocateDuringUnwind>;
 
 /// An immutable published view of the module set. Never mutated after publication.
 pub struct Snapshot {
     pub unw: Unw,
+    /// Never 0, and different for every snapshot.
+    pub id: u64,
     /// `max_known_code_address()` cached for cheap aarch64 pointer-auth mask derivation.
     pub max_code_addr: u64,
 }
 
-// SAFETY: A published `Snapshot` is immutable. `Unw::unwind_frame` takes `&self` and only
-// reads the module list (the mutable scratch state lives in the per-call `Cache` and the
-// `read_stack` closure, both owned exclusively by one cursor). `Bytes` is immutable.
+// SAFETY: A published `Snapshot` is immutable. A walk only reads the module list (the
+// mutable scratch state lives in the per-call `Cache` and the `read_stack` closure, both
+// owned exclusively by one cursor). `Bytes` is immutable.
 // Therefore concurrent shared access from multiple unwinding threads is sound.
 unsafe impl Send for Snapshot {}
 unsafe impl Sync for Snapshot {}
@@ -78,6 +80,8 @@ unsafe impl Sync for Snapshot {}
 /// enclosing [`Slot`] (guaranteed by `in_use`), so interior mutability is sound.
 pub struct SlotInner {
     pub cache: Cache,
+    /// The modules of addresses that walks in this slot looked up, by snapshot id.
+    pub module_memo: ModuleMemo,
     pub regs: UnwindRegsNative,
     pub cur_addr: FrameAddress,
     pub cur_ip: u64,
@@ -143,7 +147,8 @@ impl Slot {
 
 fn placeholder_inner() -> SlotInner {
     SlotInner {
-        cache: CacheNative::new_in(),
+        cache: Cache::default(),
+        module_memo: ModuleMemo::new(),
         regs: super::arch::make_regs(&super::arch::FhContext::zeroed(), u64::MAX),
         cur_addr: FrameAddress::from_instruction_pointer(0),
         cur_ip: 0,
@@ -379,7 +384,7 @@ pub fn with_writer<R>(f: impl FnOnce(&mut Unw) -> R) -> R {
 
     let cur = CURRENT.load(Ordering::Acquire);
     let mut new_unw: Unw = if cur.is_null() {
-        UnwinderNative::new()
+        ModuleList::new()
     } else {
         // SAFETY: cur is the current published snapshot; immutable and alive (we hold the
         // writer lock so no concurrent reclaim of CURRENT; CURRENT is only swapped here).
@@ -389,8 +394,11 @@ pub fn with_writer<R>(f: impl FnOnce(&mut Unw) -> R) -> R {
     let ret = f(&mut new_unw);
 
     let max_code_addr = new_unw.max_known_code_address();
+    // Under the writer lock, so the ids are in publication order.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let boxed = Box::into_raw(Box::new(Snapshot {
         unw: new_unw,
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         max_code_addr,
     }));
     // SeqCst (not AcqRel): pairs with the reader's SeqCst recheck load in acquire_snapshot

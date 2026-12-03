@@ -1,5 +1,5 @@
 //! Exercise the public C ABI in a separate process, so other tests cannot change
-//! framehop's global generation or claim the single cursor slot.
+//! framehop's global module keys or claim the single cursor slot.
 #![cfg(target_arch = "x86_64")]
 
 use std::alloc::{GlobalAlloc, Layout, System};

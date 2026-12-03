@@ -41,7 +41,7 @@
 
 use core::ffi::c_int;
 
-use framehop::{FrameAddress, Unwinder};
+use framehop::UnwinderNative;
 
 use crate::arch::{self, FhContext};
 use crate::state::{self, Snapshot};
@@ -308,7 +308,7 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
         return match crate::sigreturn::restore(&mut inner.regs, &mut read_stack) {
             Some(pc) if pc != 0 => {
                 inner.cur_ip = pc;
-                inner.cur_addr = FrameAddress::from_instruction_pointer(pc);
+                inner.cur_addr = framehop::FrameAddress::from_instruction_pointer(pc);
                 1
             }
             _ => {
@@ -320,7 +320,14 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
 
     // Disjoint field borrows of `*inner`: cur_addr (Copy), &mut regs, &mut cache.
     let cur_addr = inner.cur_addr;
-    let result = snap.unw.unwind_frame_signal_aware(
+    // SAFETY: a snapshot's id is not 0 and no other snapshot has it.
+    let module = unsafe {
+        inner
+            .module_memo
+            .find(&snap.unw, snap.id, cur_addr.address_for_lookup())
+    };
+    let result = UnwinderNative::unwind_frame_with_module(
+        module,
         cur_addr,
         &mut inner.regs,
         &mut inner.cache,
@@ -328,28 +335,18 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
     );
 
     match result {
-        // Total match (no unwrap): a null return address ends the stack, matching
-        // framehop's iterator. framehop can legitimately surface Ok(Some(0)) via its
-        // Uncacheable path, so this must be handled, not asserted — the read path must
-        // never panic across the FFI boundary.
-        Ok(Some((return_address, interrupted))) => match core::num::NonZeroU64::new(return_address)
-        {
-            Some(ra) => {
-                inner.cur_ip = ra.get();
-                // Past a signal frame, the caller stopped at this exact instruction, so
-                // unwind it like a first frame.
-                inner.cur_addr = if interrupted {
-                    FrameAddress::from_instruction_pointer(ra.get())
-                } else {
-                    FrameAddress::ReturnAddress(ra)
-                };
-                1 // more frames may follow
-            }
-            None => {
-                inner.done = true;
-                0
-            }
-        },
+        // After a signal frame the address is an instruction pointer: the caller stopped
+        // at that exact instruction, so it is unwound like a first frame. A null one ends
+        // the stack.
+        Ok(Some(address)) if address.address() != 0 => {
+            inner.cur_ip = address.address();
+            inner.cur_addr = address;
+            1 // more frames may follow
+        }
+        Ok(Some(_)) => {
+            inner.done = true;
+            0
+        }
         Ok(None) => {
             inner.done = true;
             0 // reached root; current frame already emitted
