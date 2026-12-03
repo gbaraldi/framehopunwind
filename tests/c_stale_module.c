@@ -157,7 +157,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "fh_init failed\n");
         return 2;
     }
-    fh_thread_register();
 
     uintptr_t lo, hi, a_hdr;
     void *a = load_plugin(argv[1], &lo, &hi, &a_hdr);

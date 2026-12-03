@@ -117,8 +117,6 @@ fn depth_a() -> (Vec<u64>, Vec<u64>) {
 
 fn ensure_init() {
     state::init(0);
-    #[cfg(unix)]
-    crate::stackbounds::register_current_thread();
     modules::init();
 }
 
@@ -217,8 +215,6 @@ fn concurrent_register_and_unwind_is_stable() {
         .map(|_| {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                #[cfg(unix)]
-                crate::stackbounds::register_current_thread();
                 let mut count = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     let (fh, _fp) = capture_and_walk(32);
@@ -289,8 +285,8 @@ fn cursor_init_clamps_reads() {
         "tiny window should truncate the walk, got {frames} frames"
     );
 
-    // The thread's real (registered) stack range, passed explicitly, unwinds normally.
-    let (lo, hi) = crate::stackbounds::current();
+    // The thread's real stack range, passed explicitly, unwinds normally.
+    let (lo, hi) = crate::stackbounds::current_thread();
     if lo != 0 && hi != 0 {
         let mut cur: FhCursor = unsafe { core::mem::zeroed() };
         let rc = cursor::cursor_init(&mut cur, &ctx, lo, hi, 0, 0);
@@ -804,7 +800,7 @@ mod signal_frame {
     #[test]
     fn walk_continues_past_signal_frame_on_alternate_stack() {
         ensure_init();
-        let (lo, hi) = crate::stackbounds::current();
+        let (lo, hi) = crate::stackbounds::current_thread();
         assert!(lo < hi, "thread stack bounds unknown");
         STACK[0].store(lo, Ordering::Relaxed);
         STACK[1].store(hi, Ordering::Relaxed);
