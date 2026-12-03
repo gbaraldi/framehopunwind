@@ -529,13 +529,10 @@ fn linux_ucontext_layout_matches_libc() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod jit_path {
     use super::*;
-    use framehop::{
-        ExplicitModuleSectionInfo, FrameAddress, Module, MustNotAllocateDuringUnwind, Unwinder,
-        UnwinderNative,
-    };
+    use framehop::{ExplicitModuleSectionInfo, FrameAddress, Module, UnwinderNative};
     use std::ops::Range;
 
-    type JitUnw = UnwinderNative<state::Bytes, MustNotAllocateDuringUnwind>;
+    type JitUnw = UnwinderNative<state::Bytes>;
 
     fn main_load_bias() -> Option<u64> {
         extern "C" fn cb(
@@ -633,7 +630,7 @@ mod jit_path {
         unsafe { core::arch::asm!("mov {}, rbp", out(reg) rbp) };
         let fp = fp_chain(rbp, max);
 
-        let mut cache = <state::Cache>::new_in();
+        let mut cache = <state::Cache>::default();
         let mut regs = crate::arch::make_regs(&ctx, u64::MAX);
         let mut addr = FrameAddress::from_instruction_pointer(crate::arch::context_ip(&ctx));
         let sp0 = crate::arch::context_sp(&ctx);
@@ -649,9 +646,9 @@ mod jit_path {
         let mut ips = vec![crate::arch::context_ip(&ctx)];
         for _ in 0..max {
             match unw.unwind_frame(addr, &mut regs, &mut cache, &mut read) {
-                Ok(Some(ra)) if ra != 0 => {
-                    ips.push(ra);
-                    addr = FrameAddress::ReturnAddress(core::num::NonZeroU64::new(ra).unwrap());
+                Ok(Some(caller)) if caller.address() != 0 => {
+                    ips.push(caller.address());
+                    addr = caller;
                 }
                 _ => break,
             }

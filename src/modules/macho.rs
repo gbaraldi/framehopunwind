@@ -281,7 +281,7 @@ fn name_eq(field: &[libc::c_char; 16], name: &[u8]) -> bool {
 mod tests {
     use super::*;
     use framehop::x86_64::{CacheX86_64, UnwindRegsX86_64, UnwinderX86_64};
-    use framehop::{FrameAddress, MustNotAllocateDuringUnwind, Unwinder};
+    use framehop::{FrameAddress, MustNotAllocateDuringUnwind};
 
     #[test]
     fn large_image_keeps_text_for_prologue_and_epilogue_unwinding() {
@@ -355,14 +355,18 @@ mod tests {
         for (offset, sp, bp) in [(1, 0x130, 0x160), (4, 0x130, 0x130), (6, 0x138, 0x160)] {
             let pc = base + 0x1000 + offset;
             let mut regs = UnwindRegsX86_64::new(pc, sp, bp);
-            let mut cache = CacheX86_64::<MustNotAllocateDuringUnwind>::new_in();
+            let mut cache = CacheX86_64::<MustNotAllocateDuringUnwind>::default();
             let result = unw.unwind_frame(
                 FrameAddress::from_instruction_pointer(pc),
                 &mut regs,
                 &mut cache,
                 &mut |addr| stack.get((addr / 8) as usize).copied().ok_or(()),
             );
-            assert_eq!(result, Ok(Some(0x12345)), "instruction offset {offset}");
+            assert_eq!(
+                result.map(|caller| caller.map(FrameAddress::address)),
+                Ok(Some(0x12345)),
+                "instruction offset {offset}"
+            );
             assert_eq!(regs.sp(), 0x140);
             assert_eq!(regs.bp(), 0x160);
         }

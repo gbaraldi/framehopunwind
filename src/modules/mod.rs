@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use framehop::{Module, Unwinder};
+use framehop::Module;
 
 use crate::state::{self, Bytes};
 

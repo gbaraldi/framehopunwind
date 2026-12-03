@@ -3,11 +3,11 @@
 //! Replaces Julia's `register_eh_frames` / `_U_dyn_register` (DWARF platforms) and the
 //! `RtlAddFunctionTable` path (Windows) for runtime-emitted code.
 //!
-//! ## The DWARF (`.eh_frame`) mapping — verified against framehop 0.16 + gimli 0.33
+//! ## The DWARF (`.eh_frame`) mapping — verified against framehop 0.17 + gimli 0.33
 //!
 //! A JIT object emits a `.eh_frame` (no `.eh_frame_hdr`) into memory at runtime address
 //! `eh_frame_ptr`, describing code in `[text_lo, text_hi)`. framehop lands this in its
-//! `DwarfCfiIndexAndEhFrame` variant (builds an FDE index at `add_module`). For lookups
+//! `DwarfCfiIndexAndEhFrame` variant (builds an FDE index in `Module::new`). For lookups
 //! to line up:
 //!
 //!   * `base_svma == base_avma == text_lo` — the index stores `fde.initial_address() -

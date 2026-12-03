@@ -79,10 +79,11 @@ framehop is x86_64 + aarch64 only, and its PE backend is x86_64-only.
 
 ## Design notes
 
-* **Hazard-pointer snapshot** (`src/state.rs`): writers publish a fresh immutable `Snapshot` (cloned framehop `Unwinder` + the mutation) via an atomic pointer; a reader publishes the pointer it is about to use into a global hazard slot and re-checks it is still current, guaranteeing the writer won't free a snapshot under a live reader. Reclamation happens on the writer thread.
-* **Cache lifetime**: the vendored framehop patch (`vendor/README.md`) uses a non-reusing 64-bit module generation in its rule-cache keys. Cursors may retain their caches across arbitrarily many snapshots without periodic sweeps or reader-side resets.
+* **Hazard-pointer snapshot** (`src/state.rs`): writers publish a fresh immutable `Snapshot` (a clone of the module list in `src/modlist.rs` + the mutation) via an atomic pointer; a reader publishes the pointer it is about to use into a global hazard slot and re-checks it is still current, guaranteeing the writer won't free a snapshot under a live reader. Reclamation happens on the writer thread.
+* **Module list** (`src/modlist.rs`): modules are kept in reference-counted chunks, so the clone for each change copies chunk pointers and the modules of one chunk. A walk finds the module of each frame there and unwinds it with framehop's `Unwinder::unwind_frame_with_module`.
+* **Cache lifetime**: framehop keys cached rules by module, with keys that are never reused. Cursors may retain their caches across arbitrarily many snapshots without periodic sweeps or reader-side resets.
 * **In-place bytes**: the unwind sections and code of loaded objects (`.eh_frame`, `__unwind_info`, `__TEXT`, `.pdata`, …) are read where the loader mapped them, never copied (see Module lifetime). Only a JIT module's `.eh_frame` is copied at registration, so the embedder may free its buffer once it deregisters the module.
-* **JIT `.eh_frame` mapping** (the correctness crux, verified against framehop 0.16 + gimli 0.33): `base_svma == base_avma == text_lo`, and `eh_frame_svma.start` is set to the **runtime** address of the eh_frame buffer so gimli resolves `DW_EH_PE_pcrel` `pc_begin` correctly.
+* **JIT `.eh_frame` mapping** (the correctness crux, verified against framehop 0.17 + gimli 0.33): `base_svma == base_avma == text_lo`, and `eh_frame_svma.start` is set to the **runtime** address of the eh_frame buffer so gimli resolves `DW_EH_PE_pcrel` `pc_begin` correctly.
 
 ## Build
 

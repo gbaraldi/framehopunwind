@@ -30,7 +30,7 @@
 //! registry lock, which the callback would then wait on forever.
 //!
 //! Julia's Windows sampler suspends the target thread and unwinds it from a separate thread.
-//! The PE unwind path does not allocate (see `vendor/README.md`), so the target can hold the
+//! framehop's PE unwind path does not allocate, so the target can hold the
 //! heap lock. Enumeration must not run while a target is suspended (loader-lock hazard).
 
 use core::ffi::c_void;
