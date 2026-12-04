@@ -76,6 +76,11 @@ pub struct SlotInner {
 }
 
 /// A reusable unwinding slot: a hazard cell + a preallocated cache + per-walk state.
+///
+/// Concurrent walks use neighboring slots, and each step writes its slot's state and
+/// reads its `seq`. The alignment keeps two slots off the same cache lines; 128 bytes
+/// because x86-64 and Apple arm64 fetch cache lines in pairs or 128-byte units.
+#[repr(align(128))]
 pub struct Slot {
     /// Claimed exclusively by one cursor for the duration of a stack walk.
     pub in_use: AtomicBool,
