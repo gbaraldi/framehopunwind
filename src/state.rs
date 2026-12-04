@@ -255,9 +255,12 @@ fn slots() -> impl Iterator<Item = &'static Slot> {
 /// the claim nonce the cursor must present on later access (see [`Slot::seq`]).
 pub fn claim_slot() -> Option<(usize, u64)> {
     for (i, s) in slots().enumerate() {
-        if s.in_use
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+        // Load before the CAS: a CAS takes the cache line exclusively even when it fails,
+        // which would take the line from the core whose walk owns the slot.
+        if !s.in_use.load(Ordering::Relaxed)
+            && s.in_use
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
         {
             let nonce = s.seq.fetch_add(1, Ordering::Relaxed) + 1;
             return Some((i, nonce));
