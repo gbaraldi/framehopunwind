@@ -27,7 +27,7 @@ The split is deliberate:
 * **Read path — async-signal-safe** (`fh_capture_context`, `fh_context_from_ucontext`, `fh_cursor_init`, `fh_step`, `fh_get_reg`, `fh_cursor_fini`): no heap allocation (framehop `MustNotAllocateDuringUnwind` + a preallocated per-cursor `Cache`), no locks (module set read via a hand-rolled hazard-pointer snapshot, never the writer mutex), no `free` (retired snapshots are reclaimed only on the writer thread). `panic = "abort"` in release prevents unwinding across the FFI boundary.
 * **Mutating path — NOT signal-safe** (`fh_init`, `fh_fini`, `fh_thread_register`, `fh_modules_refresh`, `fh_register_jit*`, `fh_deregister_jit*`): runs off the signal path (startup, dlopen, dlclose, JIT compile). It needs no exclusion from concurrent walks, which read an immutable snapshot.
 
-The one bounded resource is the cursor **slot pool**. It starts at `fh_init(num_slots)` slots (default 16) and grows by two for each `fh_thread_register`, up to 1024; each slot holds preallocated caches of about 410 KiB on x86-64 and 540 KiB on aarch64 (framehop's rule cache has 16381 entries). If every slot is busy, `fh_cursor_init` returns an error and that sample is skipped — it never blocks or allocates.
+The one bounded resource is the cursor **slot pool**. It starts at `fh_init(num_slots)` slots (default 16), rounded up to a multiple of 16. `fh_cursor_init_kind` takes the kind of walk. The first slot is kept for walks of a suspended thread and the next 7 for walks in signal handlers. An ordinary walk, one outside a signal handler, uses the rest and grows the pool by 16 slots when they are busy, up to 1024. Each slot holds preallocated caches of about 410 KiB on x86-64 and 540 KiB on aarch64 (framehop's rule cache has 16381 entries). A walk that finds no free slot returns an error and that sample is skipped. Only an ordinary walk allocates or waits: while another walk is growing the pool it waits for a slot for up to 100 ms.
 
 **Fault / slot-lifetime contract.** `fh_step`'s stack reads are bounds-checked but only *fault-bounded*: with the sp-derived fallback window a bad address can still `SIGSEGV`. The crate intentionally installs **no** `SIGSEGV` handler (it would clash with the embedder's). So:
 
@@ -39,7 +39,7 @@ The one bounded resource is the cursor **slot pool**. It starts at `fh_init(num_
 
 ### Definitions
 
-The *read path* is `fh_capture_context`, `fh_context_from_ucontext`, `fh_cursor_init*`, `fh_step`, `fh_get_reg` and `fh_cursor_fini`. The *mutating path* is every other entry point, plus the loader callbacks that this library installs on macOS and Windows. A *suspending thread* has suspended another thread and has not yet resumed it.
+The *read path* is `fh_capture_context`, `fh_context_from_ucontext`, `fh_context_from_thread_state`, `fh_cursor_init`, `fh_cursor_init_bounds`, `fh_cursor_init_bounds2`, `fh_cursor_init_kind` unless its kind is `FH_WALK_ORDINARY`, `fh_step`, `fh_get_reg` and `fh_cursor_fini`. The *mutating path* is every other entry point, plus the loader callbacks that this library installs on macOS and Windows. A *suspending thread* has suspended another thread and has not yet resumed it.
 
 ### Guarantees
 

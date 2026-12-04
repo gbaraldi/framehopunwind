@@ -44,7 +44,7 @@ use core::ffi::c_int;
 use framehop::UnwinderNative;
 
 use crate::arch::{self, FhContext};
-use crate::state::{self, Snapshot};
+use crate::state::{self, Snapshot, WalkKind};
 
 /// Magic written into a live cursor, to catch use-of-uninitialized / double-fini.
 const CURSOR_MAGIC: u64 = 0x46_48_43_55_52_53_00_01; // "FHCURS\0\x01"
@@ -56,7 +56,7 @@ const CURSOR_MAGIC: u64 = 0x46_48_43_55_52_53_00_01; // "FHCURS\0\x01"
 pub struct FhCursor {
     magic: u64,
     slot: u64,
-    /// Claim nonce from [`state::claim_slot_near`]; must still match the slot's `seq` for
+    /// Claim nonce from [`state::claim_slot`]; must still match the slot's `seq` for
     /// this cursor to count as the live owner.
     nonce: u64,
     /// Reserved padding to fix the opaque-cursor ABI at 64 bytes (must match
@@ -157,6 +157,28 @@ pub fn cursor_init_bounds2(
     stack_lo2: u64,
     stack_hi2: u64,
 ) -> c_int {
+    cursor_init_kind(
+        cur,
+        ctx,
+        stack_lo,
+        stack_hi,
+        stack_lo2,
+        stack_hi2,
+        WalkKind::Signal,
+    )
+}
+
+/// Like [`cursor_init_bounds2`], for a walk of the given kind. Async-signal-safe unless
+/// `kind` is [`WalkKind::Ordinary`].
+pub fn cursor_init_kind(
+    cur: *mut FhCursor,
+    ctx: *const FhContext,
+    stack_lo: u64,
+    stack_hi: u64,
+    stack_lo2: u64,
+    stack_hi2: u64,
+    kind: WalkKind,
+) -> c_int {
     // Write-only teardown: *cur may be uninitialized C memory, so never read it — which
     // also means a still-live cursor's slot is NOT released here (fini before re-init).
     // SAFETY: cur is valid for writes.
@@ -164,9 +186,9 @@ pub fn cursor_init_bounds2(
     // SAFETY: every capture/extraction path writes all five context words.
     let ctx: FhContext = unsafe { ctx.read() };
 
-    let (slot_idx, nonce) = match state::claim_slot_near(arch::thread_hint()) {
+    let (slot_idx, nonce) = match state::claim_slot(kind, arch::thread_hint()) {
         Some(c) => c,
-        None => return -1, // pool exhausted; skip this sample
+        None => return -1, // no free slot; skip this sample
     };
     let snap = state::acquire_snapshot(slot_idx);
     if snap.is_null() {
