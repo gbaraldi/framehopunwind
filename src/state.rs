@@ -23,7 +23,8 @@
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use framehop::{CacheNative, FrameAddress, MustNotAllocateDuringUnwind, UnwindRegsNative};
 
@@ -159,7 +160,8 @@ unsafe impl Send for WriterState {}
 //
 // Read path (guarantee 1): code from fh_cursor_init to fh_cursor_fini must not allocate, take a
 // lock, create a thread, call the loader, or touch thread-local storage that fh_thread_register did
-// not pre-fault. Slots and their caches are preallocated. The path reads an immutable snapshot of
+// not pre-fault. Slots and their caches are preallocated; only an ordinary walk, which is not on
+// the read path, adds slots. The path reads an immutable snapshot of
 // the module set through an atomic pointer and a hazard pointer. Stack reads are bounded volatile
 // loads. tests/cache_wrap.rs checks that no allocation happens, and framehop's PE unit tests
 // check the same for its Windows x86-64 unwinder.
@@ -188,7 +190,7 @@ const SLOT_CHUNK: usize = 16;
 const MAX_SLOT_CHUNKS: usize = 64;
 
 /// The slot pool, in chunks that are published once and never freed, so the signal path
-/// can scan them without locks. Grown by [`ensure_slots`], off the signal path. SeqCst
+/// can scan them without locks. Grown by [`add_chunk`], off the signal path. SeqCst
 /// publication keeps a reclaiming writer from missing a chunk a reader has claimed from.
 static SLOT_CHUNKS: [AtomicPtr<Slot>; MAX_SLOT_CHUNKS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SLOT_CHUNKS];
@@ -197,19 +199,43 @@ static SLOTS_ALLOCATED: Mutex<usize> = Mutex::new(0);
 /// The number of slots in published chunks. Stored after the chunk pointers it covers, so
 /// a reader that loads a count finds every chunk below it in `SLOT_CHUNKS`.
 static SLOTS_PUBLISHED: AtomicUsize = AtomicUsize::new(0);
-/// Threads registered with [`thread_registered`].
-static REGISTERED_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Serializes writers and guards the retired list. Never taken on the signal path.
 static WRITER: Mutex<WriterState> = Mutex::new(WriterState {
     retired: Vec::new(),
 });
 
-/// Slots allocated by `init(0)`, before any thread registers.
+/// Slots allocated by `init(0)`.
 const DEFAULT_SLOTS: usize = 16;
-/// Slots added per registered thread: one for its own walks, one for a walk from a signal
-/// handler that interrupts it.
-const SLOTS_PER_THREAD: usize = 2;
+
+/// What a walk may do to get a slot, and which slots it may claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WalkKind {
+    /// A walk that cannot allocate, such as one in a signal handler. Claims any slot but
+    /// the first.
+    Signal,
+    /// A walk of a suspended thread. The embedder runs one at a time, so the first slot is
+    /// kept for it. If that slot is busy it claims any other.
+    Suspended,
+    /// A walk that may allocate. Claims a slot past the first [`FIXED_SLOTS`], and adds
+    /// slots to the pool if those are busy.
+    Ordinary,
+}
+
+/// Slots at the start of the pool that an ordinary walk does not claim: one for a walk of
+/// a suspended thread, the rest for walks in signal handlers.
+pub const FIXED_SLOTS: usize = 8;
+
+impl WalkKind {
+    /// The first slot a walk of this kind may claim.
+    fn first_slot(self) -> usize {
+        match self {
+            WalkKind::Suspended => 0,
+            WalkKind::Signal => 1,
+            WalkKind::Ordinary => FIXED_SLOTS,
+        }
+    }
+}
 
 /// Allocate the initial slot pool: `num_slots`, or a default if 0. Off the signal path.
 pub fn init(num_slots: usize) {
@@ -220,23 +246,25 @@ pub fn init(num_slots: usize) {
     });
 }
 
-/// Grow the pool for one more thread that runs the unwinder. Off the signal path.
-pub fn thread_registered() {
-    let threads = REGISTERED_THREADS.fetch_add(1, Ordering::Relaxed) + 1;
-    ensure_slots(DEFAULT_SLOTS + SLOTS_PER_THREAD * threads);
-}
-
 /// Grow the pool to at least `n` slots (rounded up to whole chunks, up to the maximum).
-/// Off the signal path: it allocates the slots' caches.
+/// Off the signal path.
 fn ensure_slots(n: usize) {
     let mut allocated = SLOTS_ALLOCATED.lock().unwrap_or_else(|e| e.into_inner());
-    while *allocated < n && *allocated < SLOT_CHUNK * MAX_SLOT_CHUNKS {
-        let chunk: Box<[Slot]> = (0..SLOT_CHUNK).map(|_| Slot::new()).collect();
-        let first = Box::leak(chunk).as_mut_ptr();
-        SLOT_CHUNKS[*allocated / SLOT_CHUNK].store(first, Ordering::SeqCst);
-        *allocated += SLOT_CHUNK;
-        SLOTS_PUBLISHED.store(*allocated, Ordering::SeqCst);
+    while *allocated < n && add_chunk(&mut allocated) {}
+}
+
+/// Allocate and publish one chunk. False if the pool is at its maximum. Off the signal
+/// path: it allocates the slots' caches.
+fn add_chunk(allocated: &mut usize) -> bool {
+    if *allocated >= SLOT_CHUNK * MAX_SLOT_CHUNKS {
+        return false;
     }
+    let chunk: Box<[Slot]> = (0..SLOT_CHUNK).map(|_| Slot::new()).collect();
+    let first = Box::leak(chunk).as_mut_ptr();
+    SLOT_CHUNKS[*allocated / SLOT_CHUNK].store(first, Ordering::SeqCst);
+    *allocated += SLOT_CHUNK;
+    SLOTS_PUBLISHED.store(*allocated, Ordering::SeqCst);
+    true
 }
 
 #[inline]
@@ -255,30 +283,81 @@ fn slots() -> impl Iterator<Item = &'static Slot> {
     (0..MAX_SLOT_CHUNKS).map_while(slot_chunk).flatten()
 }
 
-/// [`claim_slot_near`] with the scan starting at slot 0.
-#[cfg(test)]
-pub fn claim_slot() -> Option<(usize, u64)> {
-    claim_slot_near(0)
+/// The longest an ordinary walk waits for another walk that is adding slots.
+const GROW_WAIT: Duration = Duration::from_millis(100);
+/// A walk gave up waiting for the walk that holds [`SLOTS_ALLOCATED`]. Its holder may
+/// never release it (the embedder can abandon a thread's stack), so later walks do not
+/// wait for it. Cleared when a walk next takes the lock.
+static GROWER_STUCK: AtomicBool = AtomicBool::new(false);
+
+/// Claim a free slot. Returns the slot index and the claim nonce the cursor must present
+/// on later access (see [`Slot::seq`]).
+///
+/// Lock-free and signal-safe unless `kind` is [`WalkKind::Ordinary`]. An ordinary walk
+/// that finds its slots busy adds a chunk to the pool, which allocates. If another walk is
+/// adding one, it waits for a slot for up to [`GROW_WAIT`], then fails.
+pub fn claim_slot(kind: WalkKind, thread_hint: u64) -> Option<(usize, u64)> {
+    let first = kind.first_slot();
+    // The other kinds take their kept slots first.
+    let hint = (kind == WalkKind::Ordinary).then_some(thread_hint);
+    let claimed = scan_slots(first, hint);
+    if claimed.is_some() || kind != WalkKind::Ordinary {
+        return claimed;
+    }
+    let mut waiting_since = None;
+    loop {
+        let mut allocated = match SLOTS_ALLOCATED.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if GROWER_STUCK.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if waiting_since.get_or_insert_with(Instant::now).elapsed() > GROW_WAIT {
+                    GROWER_STUCK.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                std::thread::yield_now();
+                // The other walk may have added slots.
+                match scan_slots(first, hint) {
+                    Some(claimed) => return Some(claimed),
+                    None => continue,
+                }
+            }
+        };
+        GROWER_STUCK.store(false, Ordering::Relaxed);
+        loop {
+            // Slots may have been freed, or added by a walk that held the lock before.
+            let claimed = scan_slots(first, hint);
+            if claimed.is_some() || !add_chunk(&mut allocated) {
+                return claimed;
+            }
+        }
+    }
 }
 
-/// Claim a free slot with a lock-free CAS scan. Signal-safe. Returns the slot index and
-/// the claim nonce the cursor must present on later access (see [`Slot::seq`]).
+/// Claim a free slot at index `first` or later. Lock-free and signal-safe.
 ///
-/// The scan starts at a slot chosen from `hint` and wraps around. Callers pass a value
-/// that identifies the walking thread, so that a thread's walks reuse the same slot and
-/// its warm rule cache, and walks on different threads start at different slots instead
-/// of contending for the first ones.
-pub fn claim_slot_near(hint: u64) -> Option<(usize, u64)> {
-    let n = SLOTS_PUBLISHED.load(Ordering::SeqCst);
+/// With a `hint` the scan starts at a slot chosen from it and wraps around. Callers pass
+/// a value that identifies the walking thread, so that a thread's walks reuse the same
+/// slot and its warm rule cache, and walks on different threads start at different slots
+/// instead of contending for the first ones.
+pub(crate) fn scan_slots(first: usize, hint: Option<u64>) -> Option<(usize, u64)> {
+    let n = SLOTS_PUBLISHED.load(Ordering::SeqCst).checked_sub(first)?;
     if n == 0 {
         return None;
     }
-    // Mix the hint, whose low bits are often zero, and map it onto [0, n) with a
-    // multiply-high instead of a division.
-    let mixed = hint.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut i = ((u128::from(mixed) * n as u128) >> 64) as usize;
+    let mut i = match hint {
+        // Mix the hint, whose low bits are often zero, and map it onto [0, n) with a
+        // multiply-high instead of a division.
+        Some(hint) => {
+            let mixed = hint.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ((u128::from(mixed) * n as u128) >> 64) as usize
+        }
+        None => 0,
+    };
     for _ in 0..n {
-        let s = slot(i)?;
+        let s = slot(first + i)?;
         // Load before the CAS: a CAS takes the cache line exclusively even when it fails,
         // which would take the line from the core whose walk owns the slot.
         if !s.in_use.load(Ordering::Relaxed)
@@ -287,7 +366,7 @@ pub fn claim_slot_near(hint: u64) -> Option<(usize, u64)> {
                 .is_ok()
         {
             let nonce = s.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            return Some((i, nonce));
+            return Some((first + i, nonce));
         }
         i += 1;
         if i == n {

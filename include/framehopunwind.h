@@ -36,9 +36,11 @@
  * Concurrency contract
  * ---------------------------------------------------------------------------
  * Definitions. The read path is fh_capture_context, fh_context_from_ucontext,
- * fh_cursor_init*, fh_step, fh_get_reg and fh_cursor_fini. The mutating path is every other
- * entry point, plus the loader callbacks that this library installs on macOS and Windows. A
- * suspending thread has suspended another thread and has not yet resumed it.
+ * fh_context_from_thread_state, fh_cursor_init, fh_cursor_init_bounds,
+ * fh_cursor_init_bounds2, fh_cursor_init_kind unless its kind is FH_WALK_ORDINARY, fh_step,
+ * fh_get_reg and fh_cursor_fini. The mutating path is every other entry point, plus the loader callbacks
+ * that this library installs on macOS and Windows. A suspending thread has suspended
+ * another thread and has not yet resumed it.
  *
  * Guarantees.
  *   1. The read path acquires nothing: no lock, heap allocation, loader call, thread
@@ -91,9 +93,10 @@
  * at exactly the wrong moment.
  *
  * A cursor owns a pooled slot (a preallocated unwind cache) from fh_cursor_init until
- * fh_cursor_fini. The pool starts at fh_init's num_slots and grows by two slots for
- * each fh_thread_register, up to 1024; if it is exhausted fh_cursor_init returns <0
- * (skip that sample) — it never blocks or allocates.
+ * fh_cursor_fini. The pool starts at fh_init's num_slots, rounded up to a multiple of
+ * 16. If a walk finds no free slot, fh_cursor_init returns <0 (skip that sample). Only an
+ * ordinary walk (fh_cursor_init_kind) grows the pool, by 16 slots at a time, up to 1024;
+ * the other kinds never block.
  *
  * A cursor is single-owner: do not copy the struct, share it across threads, or step it
  * concurrently. (A per-claim nonce makes fini on a stale copy or a racing double-fini a
@@ -167,9 +170,8 @@ int fh_supported(void);
  * currently-loaded modules. Idempotent. Returns 0 on success. Call once at startup. */
 int fh_init(size_t num_slots);
 
-/* Capture per-thread state needed off the signal path (stack bounds), and grow the slot
- * pool by two slots. Call once per thread that will be unwound/profiled, before any
- * sampling. */
+/* Capture per-thread state needed off the signal path (stack bounds). Call once per
+ * thread that will be unwound/profiled, before any sampling. */
 void fh_thread_register(void);
 
 /* Re-scan loaded modules. A walk uses the set of loaded objects as of the last call. Call
@@ -229,6 +231,24 @@ int fh_cursor_init_bounds(fh_cursor *cur, const fh_context *ctx,
 int fh_cursor_init_bounds2(fh_cursor *cur, const fh_context *ctx,
                            uint64_t stack_lo, uint64_t stack_hi,
                            uint64_t stack_lo2, uint64_t stack_hi2);
+
+/* What a walk may do to get a slot, and which slots it may use. */
+/* A walk that cannot allocate, such as one in a signal handler. */
+#define FH_WALK_SIGNAL 0
+/* A walk of a suspended thread. One slot is kept for this kind, so run one such walk at a
+ * time; another one at the same time competes with FH_WALK_SIGNAL walks for a slot. */
+#define FH_WALK_SUSPENDED 1
+/* A walk that may allocate, such as a thread walking its own stack outside a signal
+ * handler. If its slots are busy it grows the pool. If another walk is growing the pool
+ * at that moment, it waits for a slot for up to 100 ms, then fails. NOT async-signal-safe. */
+#define FH_WALK_ORDINARY 2
+
+/* Like fh_cursor_init_bounds2, for a walk of the given kind (FH_WALK_*). The first 8 slots
+ * of the pool are kept for FH_WALK_SUSPENDED and FH_WALK_SIGNAL walks. The other
+ * fh_cursor_init* functions start a FH_WALK_SIGNAL walk. */
+int fh_cursor_init_kind(fh_cursor *cur, const fh_context *ctx,
+                        uint64_t stack_lo, uint64_t stack_hi,
+                        uint64_t stack_lo2, uint64_t stack_hi2, int kind);
 
 /* Output the CURRENT frame's ip/sp into *ip and *sp, then advance one frame.
  * Returns:  >0  a frame was produced and more may follow;

@@ -95,7 +95,7 @@ mod api {
     /// Initialize the library: allocate the unwinding slot pool and enumerate the
     /// currently-loaded modules (on macOS, by installing dyld's add/remove-image
     /// callbacks, which keep the set current from then on). Idempotent. `num_slots == 0`
-    /// selects a default (16); `fh_thread_register` grows the pool. Returns 0 on success.
+    /// selects a default (16); an ordinary walk (`fh_cursor_init_kind`) grows the pool. Returns 0 on success.
     /// **Not** async-signal-safe; call once at startup.
     #[no_mangle]
     pub extern "C" fn fh_init(num_slots: usize) -> c_int {
@@ -121,13 +121,11 @@ mod api {
     #[cfg(not(all(panic = "abort", unix)))]
     fn install_panic_hook() {}
 
-    /// Capture per-thread state needed off the signal path: preallocated stack bounds, and
-    /// two more slots in the pool. Call once per thread that will be unwound (profiled),
-    /// before any sampling.
+    /// Capture per-thread state needed off the signal path: preallocated stack bounds.
+    /// Call once per thread that will be unwound (profiled), before any sampling.
     #[no_mangle]
     pub extern "C" fn fh_thread_register() {
         crate::stackbounds::register_current_thread();
-        crate::state::thread_registered();
     }
 
     /// Re-scan loaded modules. A walk uses the set of loaded objects as of the last call.
@@ -234,6 +232,39 @@ mod api {
             return -100;
         }
         crate::cursor::cursor_init_bounds2(cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2)
+    }
+
+    /// Like `fh_cursor_init_bounds2`, for a walk of kind `kind`, which selects the slots the
+    /// walk may use:
+    /// * `FH_WALK_SIGNAL` (0): a walk that cannot allocate, such as one in a signal
+    ///   handler. The other `fh_cursor_init*` functions are of this kind.
+    /// * `FH_WALK_SUSPENDED` (1): a walk of a suspended thread. One slot is kept for this
+    ///   kind, so run one such walk at a time.
+    /// * `FH_WALK_ORDINARY` (2): a walk that may allocate, such as a thread walking its own
+    ///   stack outside a signal handler. If its slots are busy it grows the pool by 16
+    ///   slots, up to 1024. **Not** async-signal-safe.
+    ///
+    /// Any other value is `FH_WALK_SIGNAL`.
+    #[no_mangle]
+    pub extern "C" fn fh_cursor_init_kind(
+        cur: *mut FhCursor,
+        ctx: *const FhContext,
+        stack_lo: u64,
+        stack_hi: u64,
+        stack_lo2: u64,
+        stack_hi2: u64,
+        kind: c_int,
+    ) -> c_int {
+        use crate::state::WalkKind;
+        if cur.is_null() || ctx.is_null() {
+            return -100;
+        }
+        let kind = match kind {
+            1 => WalkKind::Suspended,
+            2 => WalkKind::Ordinary,
+            _ => WalkKind::Signal,
+        };
+        crate::cursor::cursor_init_kind(cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2, kind)
     }
 
     /// Output the current frame's ip/sp into `*ip`/`*sp`, then advance one frame.
@@ -356,6 +387,18 @@ mod api_stub {
         _stack_hi: u64,
         _stack_lo2: u64,
         _stack_hi2: u64,
+    ) -> c_int {
+        -1
+    }
+    #[no_mangle]
+    pub extern "C" fn fh_cursor_init_kind(
+        _cur: *mut c_void,
+        _ctx: *const c_void,
+        _stack_lo: u64,
+        _stack_hi: u64,
+        _stack_lo2: u64,
+        _stack_hi2: u64,
+        _kind: c_int,
     ) -> c_int {
         -1
     }

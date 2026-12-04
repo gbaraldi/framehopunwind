@@ -913,32 +913,6 @@ fn jit_registration_cost() {
     }
 }
 
-/// The slot pool starts small and grows as threads register.
-#[test]
-fn slot_pool_grows_with_registered_threads() {
-    ensure_init();
-    for _ in 0..10 {
-        state::thread_registered();
-    }
-    // At least 16 + 2 * 10 slots now exist; other tests may hold a few at any moment.
-    let mut claimed = Vec::new();
-    while let Some(c) = state::claim_slot() {
-        claimed.push(c);
-        if claimed.len() == 30 {
-            break;
-        }
-    }
-    assert_eq!(claimed.len(), 30, "pool did not grow");
-    let mut indices: Vec<usize> = claimed.iter().map(|&(i, _)| i).collect();
-    indices.sort_unstable();
-    indices.dedup();
-    assert_eq!(indices.len(), claimed.len(), "a slot was claimed twice");
-    for (i, nonce) in claimed {
-        assert!(state::nonce_matches(i, nonce));
-        state::release_slot(i, nonce);
-    }
-}
-
 /// Claims that start the scan at different slots wrap around the pool, and never hand out
 /// a slot twice.
 #[test]
@@ -948,7 +922,7 @@ fn claims_from_any_start_are_distinct() {
     let mut claimed = Vec::new();
     for k in 0..12u64 {
         // Spread the start over the whole pool, including its last slots.
-        if let Some(c) = state::claim_slot_near(k.wrapping_mul(0x1234_5678_9abc_def1)) {
+        if let Some(c) = state::scan_slots(0, Some(k.wrapping_mul(0x1234_5678_9abc_def1))) {
             claimed.push(c);
         }
     }
