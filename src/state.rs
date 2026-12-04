@@ -23,7 +23,8 @@
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use framehop::{CacheNative, FrameAddress, MustNotAllocateDuringUnwind, UnwindRegsNative};
 
@@ -157,9 +158,10 @@ unsafe impl Send for WriterState {}
 // ---------------------------------------------------------------------------
 // Internal invariants behind the concurrency contract in include/framehopunwind.h.
 //
-// Read path (guarantee 1): code from fh_cursor_init to fh_cursor_fini must not allocate, take a
+// Read path (guarantee 1): code from fh_cursor_init_no_alloc to fh_cursor_fini must not allocate, take a
 // lock, create a thread, call the loader, or touch thread-local storage that fh_thread_register did
-// not pre-fault. Slots and their caches are preallocated. The path reads an immutable snapshot of
+// not pre-fault. Slots and their caches are preallocated; only fh_cursor_init,
+// fh_cursor_init_bounds and fh_cursor_init_bounds2, which are not on the read path, add slots. The path reads an immutable snapshot of
 // the module set through an atomic pointer and a hazard pointer. Stack reads are bounded volatile
 // loads. tests/cache_wrap.rs checks that no allocation happens, and framehop's PE unit tests
 // check the same for its Windows x86-64 unwinder.
@@ -182,13 +184,13 @@ unsafe impl Send for WriterState {}
 /// The currently published snapshot. Null until the first publish.
 static CURRENT: AtomicPtr<Snapshot> = AtomicPtr::new(ptr::null_mut());
 
-/// Slots per chunk of the slot pool.
-const SLOT_CHUNK: usize = 16;
-/// The most chunks the pool grows to.
-const MAX_SLOT_CHUNKS: usize = 64;
+/// Slots per chunk of the shared slot pool.
+const SLOT_CHUNK: usize = 8;
+/// The most chunks the shared pool grows to.
+const MAX_SLOT_CHUNKS: usize = 128;
 
-/// The slot pool, in chunks that are published once and never freed, so the signal path
-/// can scan them without locks. Grown by [`ensure_slots`], off the signal path. SeqCst
+/// The shared slot pool, in chunks that are published once and never freed, so the signal path
+/// can scan them without locks. Grown by [`add_chunk`], off the signal path. SeqCst
 /// publication keeps a reclaiming writer from missing a chunk a reader has claimed from.
 static SLOT_CHUNKS: [AtomicPtr<Slot>; MAX_SLOT_CHUNKS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SLOT_CHUNKS];
@@ -197,21 +199,92 @@ static SLOTS_ALLOCATED: Mutex<usize> = Mutex::new(0);
 /// The number of slots in published chunks. Stored after the chunk pointers it covers, so
 /// a reader that loads a count finds every chunk below it in `SLOT_CHUNKS`.
 static SLOTS_PUBLISHED: AtomicUsize = AtomicUsize::new(0);
-/// Threads registered with [`thread_registered`].
-static REGISTERED_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Serializes writers and guards the retired list. Never taken on the signal path.
 static WRITER: Mutex<WriterState> = Mutex::new(WriterState {
     retired: Vec::new(),
 });
 
-/// Slots allocated by `init(0)`, before any thread registers.
+/// Slots allocated by `init(0)`.
 const DEFAULT_SLOTS: usize = 16;
-/// Slots added per registered thread: one for its own walks, one for a walk from a signal
-/// handler that interrupts it.
-const SLOTS_PER_THREAD: usize = 2;
 
-/// Allocate the initial slot pool: `num_slots`, or a default if 0. Off the signal path.
+/// The most pools [`create_pool`] makes.
+const MAX_POOLS: usize = 64;
+/// The most slots in one such pool.
+const MAX_POOL_SLOTS: usize = 1024;
+/// Set in the index of a slot of a pool made by [`create_pool`]. The pool number is in
+/// bits 16 to 31 and the slot's place in the pool in the low 16.
+const POOL_SLOT: usize = 1 << 32;
+
+/// A pool of a fixed size, for walks that cannot allocate. Published once and never freed.
+struct FixedPool {
+    slots: AtomicPtr<Slot>,
+    /// Stored before `slots`, so a reader that loads `slots` finds the length.
+    len: AtomicUsize,
+}
+
+static POOLS: [FixedPool; MAX_POOLS] = [const {
+    FixedPool {
+        slots: AtomicPtr::new(ptr::null_mut()),
+        len: AtomicUsize::new(0),
+    }
+}; MAX_POOLS];
+/// Serializes [`create_pool`]; holds the number of pools made.
+static POOLS_CREATED: Mutex<usize> = Mutex::new(0);
+
+/// Make a pool of `num_slots` slots and return its number, or `None` if `num_slots` is 0
+/// or too large, or if no more pools can be made. Off the signal path.
+pub fn create_pool(num_slots: usize) -> Option<usize> {
+    if num_slots == 0 || num_slots > MAX_POOL_SLOTS {
+        return None;
+    }
+    let mut created = POOLS_CREATED.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = POOLS.get(*created)?;
+    let slots: Box<[Slot]> = (0..num_slots).map(|_| Slot::new()).collect();
+    pool.len.store(num_slots, Ordering::SeqCst);
+    // SeqCst, as for a chunk of the shared pool.
+    pool.slots
+        .store(Box::leak(slots).as_mut_ptr(), Ordering::SeqCst);
+    *created += 1;
+    Some(*created - 1)
+}
+
+#[inline]
+fn pool_slots(pool: usize) -> Option<&'static [Slot]> {
+    let pool = POOLS.get(pool)?;
+    let first = pool.slots.load(Ordering::SeqCst);
+    if first.is_null() {
+        return None;
+    }
+    // SAFETY: a published pool holds `len` initialized slots and is never freed.
+    Some(unsafe { core::slice::from_raw_parts(first, pool.len.load(Ordering::SeqCst)) })
+}
+
+/// Claim a free slot of pool `pool`. Lock-free and signal-safe. Returns the slot index and
+/// the claim nonce, as [`claim_slot`] does, or `None` if every slot is busy or there is no
+/// such pool.
+pub fn claim_pool_slot(pool: usize) -> Option<(usize, u64)> {
+    for (i, s) in pool_slots(pool)?.iter().enumerate() {
+        if try_claim(s) {
+            let nonce = s.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            return Some((POOL_SLOT | (pool << 16) | i, nonce));
+        }
+    }
+    None
+}
+
+/// Mark `s` claimed if it is free.
+#[inline]
+fn try_claim(s: &Slot) -> bool {
+    // Load before the CAS: a CAS takes the cache line exclusively even when it fails,
+    // which would take the line from the core whose walk owns the slot.
+    !s.in_use.load(Ordering::Relaxed)
+        && s.in_use
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Allocate the shared slot pool: `num_slots`, or a default if 0. Off the signal path.
 pub fn init(num_slots: usize) {
     ensure_slots(if num_slots == 0 {
         DEFAULT_SLOTS
@@ -220,23 +293,25 @@ pub fn init(num_slots: usize) {
     });
 }
 
-/// Grow the pool for one more thread that runs the unwinder. Off the signal path.
-pub fn thread_registered() {
-    let threads = REGISTERED_THREADS.fetch_add(1, Ordering::Relaxed) + 1;
-    ensure_slots(DEFAULT_SLOTS + SLOTS_PER_THREAD * threads);
-}
-
 /// Grow the pool to at least `n` slots (rounded up to whole chunks, up to the maximum).
-/// Off the signal path: it allocates the slots' caches.
+/// Off the signal path.
 fn ensure_slots(n: usize) {
     let mut allocated = SLOTS_ALLOCATED.lock().unwrap_or_else(|e| e.into_inner());
-    while *allocated < n && *allocated < SLOT_CHUNK * MAX_SLOT_CHUNKS {
-        let chunk: Box<[Slot]> = (0..SLOT_CHUNK).map(|_| Slot::new()).collect();
-        let first = Box::leak(chunk).as_mut_ptr();
-        SLOT_CHUNKS[*allocated / SLOT_CHUNK].store(first, Ordering::SeqCst);
-        *allocated += SLOT_CHUNK;
-        SLOTS_PUBLISHED.store(*allocated, Ordering::SeqCst);
+    while *allocated < n && add_chunk(&mut allocated) {}
+}
+
+/// Allocate and publish one chunk. False if the pool is at its maximum. Off the signal
+/// path: it allocates the slots' caches.
+fn add_chunk(allocated: &mut usize) -> bool {
+    if *allocated >= SLOT_CHUNK * MAX_SLOT_CHUNKS {
+        return false;
     }
+    let chunk: Box<[Slot]> = (0..SLOT_CHUNK).map(|_| Slot::new()).collect();
+    let first = Box::leak(chunk).as_mut_ptr();
+    SLOT_CHUNKS[*allocated / SLOT_CHUNK].store(first, Ordering::SeqCst);
+    *allocated += SLOT_CHUNK;
+    SLOTS_PUBLISHED.store(*allocated, Ordering::SeqCst);
+    true
 }
 
 #[inline]
@@ -249,26 +324,71 @@ fn slot_chunk(i: usize) -> Option<&'static [Slot]> {
     Some(unsafe { core::slice::from_raw_parts(first, SLOT_CHUNK) })
 }
 
-/// Every allocated slot, in index order. Signal-safe.
+/// Every allocated slot, of the shared pool and of the pools made by [`create_pool`].
+/// Signal-safe.
 #[inline]
 fn slots() -> impl Iterator<Item = &'static Slot> {
-    (0..MAX_SLOT_CHUNKS).map_while(slot_chunk).flatten()
+    let shared = (0..MAX_SLOT_CHUNKS).map_while(slot_chunk).flatten();
+    shared.chain((0..MAX_POOLS).map_while(pool_slots).flatten())
 }
 
-/// [`claim_slot_near`] with the scan starting at slot 0.
-#[cfg(test)]
-pub fn claim_slot() -> Option<(usize, u64)> {
-    claim_slot_near(0)
+/// The longest a walk waits for another walk that is adding slots to the shared pool.
+const GROW_WAIT: Duration = Duration::from_millis(100);
+/// A walk gave up waiting for the walk that holds [`SLOTS_ALLOCATED`]. Its holder may
+/// never release it (the embedder can abandon a thread's stack), so later walks do not
+/// wait for it. Cleared when a walk next takes the lock.
+static GROWER_STUCK: AtomicBool = AtomicBool::new(false);
+
+/// Claim a free slot of the shared pool. Returns the slot index and the claim nonce the
+/// cursor must present on later access (see [`Slot::seq`]).
+///
+/// If every slot is busy this adds a chunk to the pool, so it may allocate and is not
+/// signal-safe. If another walk is adding one, it waits for a slot for up to
+/// [`GROW_WAIT`], then fails. `hint` is as for [`scan_slots`].
+pub fn claim_slot(hint: u64) -> Option<(usize, u64)> {
+    let claimed = scan_slots(hint);
+    if claimed.is_some() {
+        return claimed;
+    }
+    let mut waiting_since = None;
+    loop {
+        let mut allocated = match SLOTS_ALLOCATED.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if GROWER_STUCK.load(Ordering::Relaxed) {
+                    return None;
+                }
+                if waiting_since.get_or_insert_with(Instant::now).elapsed() > GROW_WAIT {
+                    GROWER_STUCK.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                std::thread::yield_now();
+                // The other walk may have added slots.
+                match scan_slots(hint) {
+                    Some(claimed) => return Some(claimed),
+                    None => continue,
+                }
+            }
+        };
+        GROWER_STUCK.store(false, Ordering::Relaxed);
+        loop {
+            // Slots may have been freed, or added by a walk that held the lock before.
+            let claimed = scan_slots(hint);
+            if claimed.is_some() || !add_chunk(&mut allocated) {
+                return claimed;
+            }
+        }
+    }
 }
 
-/// Claim a free slot with a lock-free CAS scan. Signal-safe. Returns the slot index and
-/// the claim nonce the cursor must present on later access (see [`Slot::seq`]).
+/// Claim a free slot of the shared pool, without adding any. Lock-free and signal-safe.
 ///
 /// The scan starts at a slot chosen from `hint` and wraps around. Callers pass a value
 /// that identifies the walking thread, so that a thread's walks reuse the same slot and
 /// its warm rule cache, and walks on different threads start at different slots instead
 /// of contending for the first ones.
-pub fn claim_slot_near(hint: u64) -> Option<(usize, u64)> {
+pub(crate) fn scan_slots(hint: u64) -> Option<(usize, u64)> {
     let n = SLOTS_PUBLISHED.load(Ordering::SeqCst);
     if n == 0 {
         return None;
@@ -279,13 +399,7 @@ pub fn claim_slot_near(hint: u64) -> Option<(usize, u64)> {
     let mut i = ((u128::from(mixed) * n as u128) >> 64) as usize;
     for _ in 0..n {
         let s = slot(i)?;
-        // Load before the CAS: a CAS takes the cache line exclusively even when it fails,
-        // which would take the line from the core whose walk owns the slot.
-        if !s.in_use.load(Ordering::Relaxed)
-            && s.in_use
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
+        if try_claim(s) {
             let nonce = s.seq.fetch_add(1, Ordering::Relaxed) + 1;
             return Some((i, nonce));
         }
@@ -309,6 +423,9 @@ pub fn nonce_matches(idx: usize, nonce: u64) -> bool {
 
 #[inline]
 pub fn slot(idx: usize) -> Option<&'static Slot> {
+    if idx & POOL_SLOT != 0 {
+        return pool_slots((idx >> 16) & 0xffff)?.get(idx & 0xffff);
+    }
     slot_chunk(idx / SLOT_CHUNK)?.get(idx % SLOT_CHUNK)
 }
 

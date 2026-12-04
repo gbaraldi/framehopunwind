@@ -16,9 +16,9 @@
 //! ## Async-signal-safety
 //!
 //! The **read path** — [`fh_capture_context`], [`fh_context_from_ucontext`],
-//! [`fh_cursor_init`], [`fh_step`], [`fh_get_reg`], [`fh_cursor_fini`] — is
+//! [`fh_cursor_init_no_alloc`], [`fh_step`], [`fh_get_reg`], [`fh_cursor_fini`] — is
 //! async-signal-safe: no allocation, no locks, no `free`. The **mutating path**
-//! ([`fh_init`], [`fh_register_jit`], [`fh_modules_refresh`], …) is not, and is meant to
+//! ([`fh_init`], [`fh_register_jit`], [`fh_modules_refresh`], [`fh_cursor_init`], …) is not, and is meant to
 //! run off the signal path (JIT compile time, dlopen, startup). It needs no exclusion from
 //! concurrent walks.
 //!
@@ -92,10 +92,11 @@ mod api {
     use crate::arch::FhContext;
     use crate::cursor::FhCursor;
 
-    /// Initialize the library: allocate the unwinding slot pool and enumerate the
+    /// Initialize the library: allocate the shared slot pool and enumerate the
     /// currently-loaded modules (on macOS, by installing dyld's add/remove-image
     /// callbacks, which keep the set current from then on). Idempotent. `num_slots == 0`
-    /// selects a default (16); `fh_thread_register` grows the pool. Returns 0 on success.
+    /// selects a default (16); `fh_cursor_init`, `fh_cursor_init_bounds` and
+    /// `fh_cursor_init_bounds2` grow the pool. Returns 0 on success.
     /// **Not** async-signal-safe; call once at startup.
     #[no_mangle]
     pub extern "C" fn fh_init(num_slots: usize) -> c_int {
@@ -121,13 +122,11 @@ mod api {
     #[cfg(not(all(panic = "abort", unix)))]
     fn install_panic_hook() {}
 
-    /// Capture per-thread state needed off the signal path: preallocated stack bounds, and
-    /// two more slots in the pool. Call once per thread that will be unwound (profiled),
-    /// before any sampling.
+    /// Capture per-thread state needed off the signal path: preallocated stack bounds.
+    /// Call once per thread that will be unwound (profiled), before any sampling.
     #[no_mangle]
     pub extern "C" fn fh_thread_register() {
         crate::stackbounds::register_current_thread();
-        crate::state::thread_registered();
     }
 
     /// Re-scan loaded modules. A walk uses the set of loaded objects as of the last call.
@@ -188,7 +187,9 @@ mod api {
     }
 
     /// Initialize `cur` to unwind from `ctx`. Returns 0 on success, `<0` on failure (no
-    /// modules published, or the slot pool is exhausted). Async-signal-safe.
+    /// modules published, or no slot). The walk claims a slot of the shared pool, and adds
+    /// slots to the pool if all are busy. **Not** async-signal-safe: in a signal handler,
+    /// or while another thread is suspended, use `fh_cursor_init_no_alloc`.
     /// (`cur` may be uninitialized storage; the cursor layer only writes it.)
     #[no_mangle]
     pub extern "C" fn fh_cursor_init(cur: *mut FhCursor, ctx: *const FhContext) -> c_int {
@@ -203,7 +204,7 @@ mod api {
     /// captured from another thread (a suspended-target sampler) or from an
     /// embedder-managed stack — the per-thread registered bounds cannot cover those — to
     /// make the stack reads fault-free. `0, 0` falls back to the registered-bounds /
-    /// sp-window heuristic. Async-signal-safe.
+    /// sp-window heuristic. **Not** async-signal-safe, as `fh_cursor_init`.
     #[no_mangle]
     pub extern "C" fn fh_cursor_init_bounds(
         cur: *mut FhCursor,
@@ -220,7 +221,8 @@ mod api {
     /// Like `fh_cursor_init_bounds`, plus a second stack-read window
     /// `[stack_lo2, stack_hi2)` (ignored if empty). Pass the signal stack as the first
     /// window and the interrupted stack as the second to walk from a signal handler running
-    /// on an alternate stack into the code it interrupted. Async-signal-safe.
+    /// on an alternate stack into the code it interrupted. **Not** async-signal-safe, as
+    /// `fh_cursor_init`.
     #[no_mangle]
     pub extern "C" fn fh_cursor_init_bounds2(
         cur: *mut FhCursor,
@@ -234,6 +236,39 @@ mod api {
             return -100;
         }
         crate::cursor::cursor_init_bounds2(cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2)
+    }
+
+    /// Make a pool of `num_slots` slots (1 to 1024) for `fh_cursor_init_no_alloc`. Returns
+    /// the pool, a number `>= 0`, or `<0` on failure. A pool is never freed, and at most 64
+    /// can be made. **Not** async-signal-safe.
+    #[no_mangle]
+    pub extern "C" fn fh_slot_pool_create(num_slots: usize) -> c_int {
+        match crate::state::create_pool(num_slots) {
+            Some(pool) => pool as c_int,
+            None => -1,
+        }
+    }
+
+    /// Like `fh_cursor_init_bounds2`, but the walk claims a slot of `pool`, made with
+    /// `fh_slot_pool_create`, and fails if they are all busy. Async-signal-safe.
+    #[no_mangle]
+    pub extern "C" fn fh_cursor_init_no_alloc(
+        cur: *mut FhCursor,
+        ctx: *const FhContext,
+        stack_lo: u64,
+        stack_hi: u64,
+        stack_lo2: u64,
+        stack_hi2: u64,
+        pool: c_int,
+    ) -> c_int {
+        if cur.is_null() || ctx.is_null() {
+            return -100;
+        }
+        // A negative `pool` names no pool: the claim fails after `*cur` is written.
+        let pool = usize::try_from(pool).unwrap_or(usize::MAX);
+        crate::cursor::cursor_init_no_alloc(
+            cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2, pool,
+        )
     }
 
     /// Output the current frame's ip/sp into `*ip`/`*sp`, then advance one frame.
@@ -356,6 +391,22 @@ mod api_stub {
         _stack_hi: u64,
         _stack_lo2: u64,
         _stack_hi2: u64,
+    ) -> c_int {
+        -1
+    }
+    #[no_mangle]
+    pub extern "C" fn fh_slot_pool_create(_num_slots: usize) -> c_int {
+        -1
+    }
+    #[no_mangle]
+    pub extern "C" fn fh_cursor_init_no_alloc(
+        _cur: *mut c_void,
+        _ctx: *const c_void,
+        _stack_lo: u64,
+        _stack_hi: u64,
+        _stack_lo2: u64,
+        _stack_hi2: u64,
+        _pool: c_int,
     ) -> c_int {
         -1
     }

@@ -42,7 +42,7 @@ fn fp_chain(mut rbp: u64, max: usize) -> Vec<u64> {
     out
 }
 
-/// Unwind `ctx` via the public read path (eager/global unwinder), returning reported ips.
+/// Unwind `ctx` with a cursor on the shared pool, returning reported ips.
 fn unwind_via_cursor(ctx: &FhContext, max: usize) -> Vec<u64> {
     let mut cur: FhCursor = unsafe { core::mem::zeroed() };
     let rc = cursor::cursor_init(&mut cur, ctx);
@@ -731,6 +731,8 @@ mod signal_frame {
     static ALT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     static STACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     static INTERRUPTED_IP: AtomicU64 = AtomicU64::new(0);
+    // The handler's walk cannot allocate, so it has its own slot.
+    static POOL: AtomicUsize = AtomicUsize::new(usize::MAX);
 
     extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
         // SAFETY: the kernel passes a valid ucontext_t to an SA_SIGINFO handler.
@@ -743,13 +745,14 @@ mod signal_frame {
         let mut ctx = FhContext::zeroed();
         capture::fh_capture_context(&mut ctx);
         let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-        let rc = cursor::cursor_init_bounds2(
+        let rc = cursor::cursor_init_no_alloc(
             &mut cur,
             &ctx,
             ALT[0].load(Ordering::Relaxed),
             ALT[1].load(Ordering::Relaxed),
             STACK[0].load(Ordering::Relaxed),
             STACK[1].load(Ordering::Relaxed),
+            POOL.load(Ordering::Relaxed),
         );
         if rc != 0 {
             return;
@@ -818,6 +821,7 @@ mod signal_frame {
             };
             let mut old_ss: libc::stack_t = core::mem::zeroed();
             assert_eq!(libc::sigaltstack(&ss, &mut old_ss), 0);
+            POOL.store(state::create_pool(1).unwrap(), Ordering::Relaxed);
             let mut sa: libc::sigaction = core::mem::zeroed();
             sa.sa_sigaction = handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
@@ -913,32 +917,6 @@ fn jit_registration_cost() {
     }
 }
 
-/// The slot pool starts small and grows as threads register.
-#[test]
-fn slot_pool_grows_with_registered_threads() {
-    ensure_init();
-    for _ in 0..10 {
-        state::thread_registered();
-    }
-    // At least 16 + 2 * 10 slots now exist; other tests may hold a few at any moment.
-    let mut claimed = Vec::new();
-    while let Some(c) = state::claim_slot() {
-        claimed.push(c);
-        if claimed.len() == 30 {
-            break;
-        }
-    }
-    assert_eq!(claimed.len(), 30, "pool did not grow");
-    let mut indices: Vec<usize> = claimed.iter().map(|&(i, _)| i).collect();
-    indices.sort_unstable();
-    indices.dedup();
-    assert_eq!(indices.len(), claimed.len(), "a slot was claimed twice");
-    for (i, nonce) in claimed {
-        assert!(state::nonce_matches(i, nonce));
-        state::release_slot(i, nonce);
-    }
-}
-
 /// Claims that start the scan at different slots wrap around the pool, and never hand out
 /// a slot twice.
 #[test]
@@ -948,7 +926,7 @@ fn claims_from_any_start_are_distinct() {
     let mut claimed = Vec::new();
     for k in 0..12u64 {
         // Spread the start over the whole pool, including its last slots.
-        if let Some(c) = state::claim_slot_near(k.wrapping_mul(0x1234_5678_9abc_def1)) {
+        if let Some(c) = state::scan_slots(k.wrapping_mul(0x1234_5678_9abc_def1)) {
             claimed.push(c);
         }
     }
