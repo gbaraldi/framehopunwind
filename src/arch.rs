@@ -71,3 +71,40 @@ pub fn make_regs(ctx: &FhContext, code_ptr_auth_mask: u64) -> UnwindRegsNative {
 pub fn initial_frame_address(ctx: &FhContext) -> FrameAddress {
     FrameAddress::from_instruction_pointer(context_ip(ctx))
 }
+
+/// A value that differs between threads alive at the same time and stays the same within
+/// one thread: the thread pointer. Async-signal-safe: one register or memory read, with no
+/// call into the C library and no thread-local storage.
+#[inline]
+pub fn thread_hint() -> u64 {
+    let v: u64;
+    // SAFETY: each read below only loads the current thread's thread pointer, which the
+    // platform keeps valid for the life of the thread.
+    unsafe {
+        cfg_if::cfg_if! {
+            if #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "freebsd")))] {
+                // The TCB starts with a pointer to itself (x86-64 TLS ABI).
+                core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) v, options(nostack, readonly, preserves_flags));
+            } else if #[cfg(all(target_arch = "x86_64", target_os = "macos"))] {
+                // Slot 0 of the thread-specific data holds the pthread_t.
+                core::arch::asm!("mov {}, qword ptr gs:[0]", out(reg) v, options(nostack, readonly, preserves_flags));
+            } else if #[cfg(all(target_arch = "x86_64", target_os = "windows"))] {
+                // NT_TIB.Self: the TEB's own address.
+                core::arch::asm!("mov {}, qword ptr gs:[0x30]", out(reg) v, options(nostack, readonly, preserves_flags));
+            } else if #[cfg(all(target_arch = "aarch64", target_os = "macos"))] {
+                // The low bits held the CPU number on older kernels.
+                let tp: u64;
+                core::arch::asm!("mrs {}, tpidrro_el0", out(reg) tp, options(nomem, nostack, preserves_flags));
+                v = tp & !7;
+            } else if #[cfg(all(target_arch = "aarch64", target_os = "windows"))] {
+                // x18 holds the TEB.
+                core::arch::asm!("mov {}, x18", out(reg) v, options(nomem, nostack, preserves_flags));
+            } else if #[cfg(target_arch = "aarch64")] {
+                core::arch::asm!("mrs {}, tpidr_el0", out(reg) v, options(nomem, nostack, preserves_flags));
+            } else {
+                v = 0;
+            }
+        }
+    }
+    v
+}

@@ -194,6 +194,9 @@ static SLOT_CHUNKS: [AtomicPtr<Slot>; MAX_SLOT_CHUNKS] =
     [const { AtomicPtr::new(ptr::null_mut()) }; MAX_SLOT_CHUNKS];
 /// Serializes pool growth; holds the number of slots allocated.
 static SLOTS_ALLOCATED: Mutex<usize> = Mutex::new(0);
+/// The number of slots in published chunks. Stored after the chunk pointers it covers, so
+/// a reader that loads a count finds every chunk below it in `SLOT_CHUNKS`.
+static SLOTS_PUBLISHED: AtomicUsize = AtomicUsize::new(0);
 /// Threads registered with [`thread_registered`].
 static REGISTERED_THREADS: AtomicUsize = AtomicUsize::new(0);
 
@@ -232,6 +235,7 @@ fn ensure_slots(n: usize) {
         let first = Box::leak(chunk).as_mut_ptr();
         SLOT_CHUNKS[*allocated / SLOT_CHUNK].store(first, Ordering::SeqCst);
         *allocated += SLOT_CHUNK;
+        SLOTS_PUBLISHED.store(*allocated, Ordering::SeqCst);
     }
 }
 
@@ -251,10 +255,30 @@ fn slots() -> impl Iterator<Item = &'static Slot> {
     (0..MAX_SLOT_CHUNKS).map_while(slot_chunk).flatten()
 }
 
+/// [`claim_slot_near`] with the scan starting at slot 0.
+#[cfg(test)]
+pub fn claim_slot() -> Option<(usize, u64)> {
+    claim_slot_near(0)
+}
+
 /// Claim a free slot with a lock-free CAS scan. Signal-safe. Returns the slot index and
 /// the claim nonce the cursor must present on later access (see [`Slot::seq`]).
-pub fn claim_slot() -> Option<(usize, u64)> {
-    for (i, s) in slots().enumerate() {
+///
+/// The scan starts at a slot chosen from `hint` and wraps around. Callers pass a value
+/// that identifies the walking thread, so that a thread's walks reuse the same slot and
+/// its warm rule cache, and walks on different threads start at different slots instead
+/// of contending for the first ones.
+pub fn claim_slot_near(hint: u64) -> Option<(usize, u64)> {
+    let n = SLOTS_PUBLISHED.load(Ordering::SeqCst);
+    if n == 0 {
+        return None;
+    }
+    // Mix the hint, whose low bits are often zero, and map it onto [0, n) with a
+    // multiply-high instead of a division.
+    let mixed = hint.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut i = ((u128::from(mixed) * n as u128) >> 64) as usize;
+    for _ in 0..n {
+        let s = slot(i)?;
         // Load before the CAS: a CAS takes the cache line exclusively even when it fails,
         // which would take the line from the core whose walk owns the slot.
         if !s.in_use.load(Ordering::Relaxed)
@@ -264,6 +288,10 @@ pub fn claim_slot() -> Option<(usize, u64)> {
         {
             let nonce = s.seq.fetch_add(1, Ordering::Relaxed) + 1;
             return Some((i, nonce));
+        }
+        i += 1;
+        if i == n {
+            i = 0;
         }
     }
     None

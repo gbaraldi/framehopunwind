@@ -939,6 +939,50 @@ fn slot_pool_grows_with_registered_threads() {
     }
 }
 
+/// Claims that start the scan at different slots wrap around the pool, and never hand out
+/// a slot twice.
+#[test]
+fn claims_from_any_start_are_distinct() {
+    ensure_init();
+    // At least 16 slots exist; other tests may hold a few at any moment.
+    let mut claimed = Vec::new();
+    for k in 0..12u64 {
+        // Spread the start over the whole pool, including its last slots.
+        if let Some(c) = state::claim_slot_near(k.wrapping_mul(0x1234_5678_9abc_def1)) {
+            claimed.push(c);
+        }
+    }
+    assert_eq!(claimed.len(), 12, "a scan missed free slots");
+    let mut indices: Vec<usize> = claimed.iter().map(|&(i, _)| i).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    assert_eq!(indices.len(), claimed.len(), "a slot was claimed twice");
+    for (i, nonce) in claimed {
+        assert!(state::nonce_matches(i, nonce));
+        state::release_slot(i, nonce);
+    }
+}
+
+/// The claim hint stays the same within a thread and differs between live threads.
+#[test]
+fn thread_hint_identifies_the_thread() {
+    let here = crate::arch::thread_hint();
+    assert_ne!(here, 0);
+    assert_eq!(crate::arch::thread_hint(), here);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b = barrier.clone();
+    // The other thread stays alive until both hints are read.
+    let other = std::thread::spawn(move || {
+        let hint = crate::arch::thread_hint();
+        b.wait();
+        hint
+    });
+    barrier.wait();
+    let there = other.join().unwrap();
+    assert_ne!(there, 0);
+    assert_ne!(there, here);
+}
+
 /// Unwind info that needs a register the context does not hold is not applied: the frame
 /// is unwound by frame pointer.
 #[cfg(unix)]
