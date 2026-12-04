@@ -32,6 +32,9 @@ jobs:
       - name: Unloaded-object test (a walk through code mapped into an unloaded object's range)
         if: runner.os != 'Windows'
         run: sh tests/run_c_stale_module.sh
+      - name: No-allocation test (a walk on an unregistered thread through a dlopen-ed library)
+        if: runner.os != 'Windows'
+        run: sh tests/run_c_no_alloc.sh
 
   # The declared rust-version must actually build the crate.
   msrv:

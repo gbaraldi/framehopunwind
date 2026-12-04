@@ -43,7 +43,7 @@ mod modlist;
 mod modules;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod sigreturn;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod stackbounds;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod state;
@@ -121,12 +121,10 @@ mod api {
     #[cfg(not(all(panic = "abort", unix)))]
     fn install_panic_hook() {}
 
-    /// Capture per-thread state needed off the signal path: preallocated stack bounds, and
-    /// two more slots in the pool. Call once per thread that will be unwound (profiled),
-    /// before any sampling.
+    /// Grow the slot pool by two slots. Call once per thread that will be unwound or will
+    /// run the unwinder, before any sampling. Not async-signal-safe.
     #[no_mangle]
     pub extern "C" fn fh_thread_register() {
-        crate::stackbounds::register_current_thread();
         crate::state::thread_registered();
     }
 
@@ -199,11 +197,10 @@ mod api {
     }
 
     /// Like `fh_cursor_init`, with an explicit stack-read window `[stack_lo, stack_hi)`.
-    /// Pass the *target* thread's (or task's) exact stack range when unwinding a context
-    /// captured from another thread (a suspended-target sampler) or from an
-    /// embedder-managed stack — the per-thread registered bounds cannot cover those — to
-    /// make the stack reads fault-free. `0, 0` falls back to the registered-bounds /
-    /// sp-window heuristic. Async-signal-safe.
+    /// Pass the exact range of the stack the context is on (the current thread's, another
+    /// thread's, or an embedder-managed stack) to make the stack reads fault-free. `0, 0`
+    /// selects the window that `fh_cursor_init` uses, derived from the context's stack
+    /// pointer. Async-signal-safe.
     #[no_mangle]
     pub extern "C" fn fh_cursor_init_bounds(
         cur: *mut FhCursor,
