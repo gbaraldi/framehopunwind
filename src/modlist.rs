@@ -5,6 +5,7 @@
 //! list is kept in reference-counted chunks. A clone copies the list of chunks, and adding
 //! or removing a module copies only the modules of the chunk it is in.
 
+use core::sync::atomic::{fence, AtomicPtr, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use framehop::Module;
@@ -137,34 +138,43 @@ impl ModuleList {
     }
 }
 
-/// The number of entries of a [`ModuleMemo`], a power of two.
+/// The number of entries of a [`ModuleMemo`].
 const MEMO_ENTRIES: usize = 1024;
 
-#[derive(Clone, Copy)]
+/// An entry of a [`ModuleMemo`]. The fields are written together under `version`, a
+/// sequence lock: odd while a walk writes the entry, even otherwise.
 struct MemoEntry {
-    address: u64,
+    version: AtomicU64,
+    address: AtomicU64,
     /// The list that `module` was found in. 0 for an unused entry.
-    list_id: u64,
+    list_id: AtomicU64,
     /// Null if no module contains `address`.
-    module: *const Module<Bytes>,
+    module: AtomicPtr<Module<Bytes>>,
 }
 
-/// Remembers the module of addresses that a cursor slot looked up before, so that a walk
-/// through the same frames does not search the list again.
+/// Remembers the module of addresses that walks looked up before, so that a walk through
+/// frames seen before does not search the list again. Walks on any number of threads use
+/// one memo at the same time, and never wait for each other: a lookup that overlaps a
+/// write to its entry searches the list, and a write that overlaps another write to the
+/// same entry is dropped.
 pub struct ModuleMemo {
-    entries: Box<[MemoEntry]>,
+    entries: [MemoEntry; MEMO_ENTRIES],
 }
+
+/// The memo that all walks share.
+pub static MEMO: ModuleMemo = ModuleMemo::new();
 
 impl ModuleMemo {
-    /// Allocates the entries. Off the signal path.
-    pub fn new() -> Self {
-        let unused = MemoEntry {
-            address: 0,
-            list_id: 0,
-            module: core::ptr::null(),
-        };
+    pub const fn new() -> Self {
         Self {
-            entries: vec![unused; MEMO_ENTRIES].into_boxed_slice(),
+            entries: [const {
+                MemoEntry {
+                    version: AtomicU64::new(0),
+                    address: AtomicU64::new(0),
+                    list_id: AtomicU64::new(0),
+                    module: AtomicPtr::new(core::ptr::null_mut()),
+                }
+            }; MEMO_ENTRIES],
         }
     }
 
@@ -172,26 +182,51 @@ impl ModuleMemo {
     ///
     /// # Safety
     /// `list_id` must not be 0, and no other list may ever be passed with the same
-    /// `list_id`, to this memo or any other.
+    /// `list_id` to this memo.
     pub unsafe fn find<'a>(
-        &mut self,
+        &self,
         list: &'a ModuleList,
         list_id: u64,
         address: u64,
     ) -> Option<&'a Module<Bytes>> {
         let hash = address.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-        let entry = &mut self.entries[hash as usize % MEMO_ENTRIES];
-        if entry.address == address && entry.list_id == list_id {
-            // SAFETY: the entry was stored for this list, which does not change while it
-            // is borrowed, so the pointer is to one of its modules.
-            return unsafe { entry.module.as_ref() };
+        let entry = &self.entries[hash as usize % MEMO_ENTRIES];
+
+        let v1 = entry.version.load(Ordering::Acquire);
+        let (a, l, m) = (
+            entry.address.load(Ordering::Relaxed),
+            entry.list_id.load(Ordering::Relaxed),
+            entry.module.load(Ordering::Relaxed),
+        );
+        // Order the field loads before the second version load.
+        fence(Ordering::Acquire);
+        let v2 = entry.version.load(Ordering::Relaxed);
+        if v1 & 1 == 0 && v1 == v2 && a == address && l == list_id {
+            // SAFETY: the version did not change, so the fields are from one write, which
+            // was for this list. The list does not change while it is borrowed, so the
+            // pointer is to one of its modules.
+            return unsafe { m.as_ref() };
         }
+
         let module = list.find(address);
-        *entry = MemoEntry {
-            address,
-            list_id,
-            module: module.map_or(core::ptr::null(), |m| m as *const _),
-        };
+        // Write the entry, unless another walk is writing it. Never wait for that walk: it
+        // can be suspended, or be the code this signal handler interrupted.
+        if v2 & 1 == 0
+            && entry
+                .version
+                .compare_exchange(v2, v2 + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            // Order the odd version before the field stores.
+            fence(Ordering::Release);
+            entry.address.store(address, Ordering::Relaxed);
+            entry.list_id.store(list_id, Ordering::Relaxed);
+            entry.module.store(
+                module.map_or(core::ptr::null_mut(), |m| m as *const _ as *mut _),
+                Ordering::Relaxed,
+            );
+            entry.version.store(v2 + 2, Ordering::Release);
+        }
         module
     }
 }
@@ -400,9 +435,44 @@ mod tests {
         check(&list, &reference);
     }
 
+    /// Threads that look up the same addresses in different lists at the same time, and so
+    /// write and read the same entries, each get the module of their own list.
+    #[test]
+    fn shared_memo_finds_the_modules_of_each_list_across_threads() {
+        let memo = Box::new(ModuleMemo::new());
+        let lists: Vec<(u64, ModuleList)> = (1..=4u64)
+            .map(|id| {
+                let mut list = ModuleList::new();
+                for slot in (id..64).step_by(id as usize) {
+                    list.add_module(module(slot * 0x1000));
+                }
+                (id, list)
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for t in 0..8 {
+                let (memo, lists) = (&memo, &lists);
+                scope.spawn(move || {
+                    for round in 0..2000u64 {
+                        let (id, list) = &lists[(t + round as usize) % lists.len()];
+                        for slot in 0..64u64 {
+                            let addr = slot * 0x1000 + round % SPAN;
+                            // SAFETY: each id is used with one list.
+                            let found = unsafe { memo.find(list, *id, addr) };
+                            assert_eq!(
+                                found.map(|m| m as *const _),
+                                list.find(addr).map(|m| m as *const _)
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     fn memo_finds_the_modules_of_each_list() {
-        let mut memo = ModuleMemo::new();
+        let memo = Box::new(ModuleMemo::new());
         let mut list = ModuleList::new();
         let mut lists = Vec::new();
         for id in 1..=40u64 {
