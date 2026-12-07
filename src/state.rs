@@ -161,7 +161,7 @@ unsafe impl Send for WriterState {}
 // Read path (guarantee 1): code from fh_cursor_init_no_alloc to fh_cursor_fini must not allocate, take a
 // lock, create a thread, call the loader, or touch thread-local storage that fh_thread_register did
 // not pre-fault. Slots and their caches are preallocated; only fh_cursor_init,
-// fh_cursor_init_bounds and fh_cursor_init_bounds2, which are not on the read path, add slots. The path reads an immutable snapshot of
+// which is not on the read path, adds slots. The path reads an immutable snapshot of
 // the module set through an atomic pointer and a hazard pointer. Stack reads are bounded volatile
 // loads. tests/cache_wrap.rs checks that no allocation happens, and framehop's PE unit tests
 // check the same for its Windows x86-64 unwinder.

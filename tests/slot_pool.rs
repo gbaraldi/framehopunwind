@@ -7,7 +7,14 @@ type Cursor = [u64; 8];
 extern "C" {
     fn fh_init(slots: usize) -> i32;
     fn fh_slot_pool_create(slots: usize) -> i32;
-    fn fh_cursor_init_bounds(cur: *mut Cursor, ctx: *const [u64; 5], lo: u64, hi: u64) -> i32;
+    fn fh_cursor_init(
+        cur: *mut Cursor,
+        ctx: *const [u64; 5],
+        lo: u64,
+        hi: u64,
+        lo2: u64,
+        hi2: u64,
+    ) -> i32;
     fn fh_cursor_init_no_alloc(
         cur: *mut Cursor,
         ctx: *const [u64; 5],
@@ -31,7 +38,7 @@ fn a_walk_that_cannot_allocate_uses_only_its_pool() {
     // A walk on the shared pool.
     let open = || {
         let mut cur = [0; 8];
-        let rc = unsafe { fh_cursor_init_bounds(&mut cur, &ctx, sp, sp + 32) };
+        let rc = unsafe { fh_cursor_init(&mut cur, &ctx, sp, sp + 32, 0, 0) };
         (rc == 0).then_some(cur)
     };
     let open_in = |pool: i32| {

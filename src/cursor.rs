@@ -23,7 +23,7 @@
 //! (it would conflict with the embedder's). Three consequences the caller must respect:
 //!
 //!  1. To make reads fault-free, give every walk exact mapped bounds (register the thread,
-//!     or pass the target's stack range to [`cursor_init_bounds`] or
+//!     or pass the target's stack range to [`cursor_init`] or
 //!     [`cursor_init_no_alloc`]); out-of-stack reads
 //!     then become a clean end-of-stack instead of a fault.
 //!  2. Recovering from a faulting read by `longjmp`ing out of `fh_step` (Julia's
@@ -106,7 +106,7 @@ impl FhCursor {
 /// that stack; a cross-thread walk (sampler unwinding a suspended target) or a walk over
 /// an embedder-managed stack (e.g. a Julia task stack) never matches and takes the
 /// fallback. Callers that know the target's exact stack range should pass it to
-/// [`cursor_init_bounds`] instead, which both covers those cases and makes the reads
+/// [`cursor_init`] instead, which both covers those cases and makes the reads
 /// fault-free. The fallback is a *bounded* window above the starting sp (the stack grows
 /// downward, so callers' frames are at higher addresses): it caps how far a stray pointer
 /// can stray but does NOT guarantee fault-freedom (the window may include unmapped pages
@@ -128,32 +128,15 @@ fn stack_window(sp: u64) -> (u64, u64) {
 /// pool, which may allocate, so this is not async-signal-safe: see
 /// [`cursor_init_no_alloc`].
 ///
+/// The walk reads the stack only in `[stack_lo, stack_hi)` and `[stack_lo2, stack_hi2)`.
+/// An empty first range falls back to the registered-bounds / sp-window heuristic; an
+/// empty second range is ignored. The second range is for a walk that starts on a signal
+/// stack and crosses into the stack the signal interrupted.
+///
 /// Returns 0 on success, `<0` on failure (no published modules, or no free slot).
 /// Pointers are non-null (FFI layer checks) and correctly sized; `*cur` may be
 /// uninitialized (it is only written).
-pub fn cursor_init(cur: *mut FhCursor, ctx: *const FhContext) -> c_int {
-    cursor_init_bounds(cur, ctx, 0, 0)
-}
-
-/// Like [`cursor_init`], but with an explicit stack-read window `[stack_lo, stack_hi)`
-/// for the walk. Pass the *target* thread's (or task's) exact stack range when unwinding
-/// a context that is not the current thread's — the per-thread registered bounds cannot
-/// cover that case — which makes the stack reads fault-free. Passing `0, 0` (or an empty
-/// range) falls back to the registered-bounds / sp-window heuristic (explicit bounds
-/// skip the thread-local lookup).
-pub fn cursor_init_bounds(
-    cur: *mut FhCursor,
-    ctx: *const FhContext,
-    stack_lo: u64,
-    stack_hi: u64,
-) -> c_int {
-    cursor_init_bounds2(cur, ctx, stack_lo, stack_hi, 0, 0)
-}
-
-/// Like [`cursor_init_bounds`], plus a second stack-read window `[stack_lo2, stack_hi2)`
-/// (ignored if empty), for a walk that starts on a signal stack and crosses into the stack
-/// the signal interrupted.
-pub fn cursor_init_bounds2(
+pub fn cursor_init(
     cur: *mut FhCursor,
     ctx: *const FhContext,
     stack_lo: u64,
@@ -164,7 +147,7 @@ pub fn cursor_init_bounds2(
     cursor_init_impl(cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2, None)
 }
 
-/// Like [`cursor_init_bounds2`], but the walk claims a slot of the pool `pool`, made with
+/// Like [`cursor_init`], but the walk claims a slot of the pool `pool`, made with
 /// [`state::create_pool`], and fails if they are all busy. Async-signal-safe.
 pub fn cursor_init_no_alloc(
     cur: *mut FhCursor,

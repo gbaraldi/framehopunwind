@@ -14,8 +14,7 @@
  *
  *   * Mutating path (NOT async-signal-safe): fh_init, fh_thread_register,
  *     fh_modules_refresh, fh_register_jit, fh_deregister_jit, fh_slot_pool_create, and
- *     fh_cursor_init, fh_cursor_init_bounds and fh_cursor_init_bounds2, which may add
- *     slots for the walk. Call off the signal path (startup, dlopen, JIT compile, a walk
+ *     fh_cursor_init, which may add slots for the walk. Call off the signal path (startup, dlopen, JIT compile, a walk
  *     outside a signal handler). They need no exclusion from concurrent walks.
  *
  * ---------------------------------------------------------------------------
@@ -29,7 +28,7 @@
  *     that thread beforehand (records its pthread stack bounds in TLS);
  *   - cross-thread walks (a sampler unwinding a suspended target) or walks over an
  *     embedder-managed stack (e.g. a Julia task stack): the registered bounds CANNOT
- *     apply — pass the target's stack range to fh_cursor_init_bounds instead, or to
+ *     apply — pass the target's stack range to fh_cursor_init instead, or to
  *     fh_cursor_init_no_alloc while the target is suspended.
  * With exact bounds, out-of-stack addresses become a clean end-of-stack instead of a
  * fault. This crate does NOT install its own SIGSEGV handler (it would conflict with the
@@ -95,9 +94,8 @@
  * at exactly the wrong moment.
  *
  * A cursor owns a pooled slot (a preallocated unwind cache) from its init call until
- * fh_cursor_fini. fh_cursor_init, fh_cursor_init_bounds and fh_cursor_init_bounds2 take
- * the slot from a shared pool. It starts at fh_init's num_slots, rounded up to a multiple
- * of 8, and these calls add 8 slots when all are busy, up to 1024. fh_cursor_init_no_alloc
+ * fh_cursor_fini. fh_cursor_init takes the slot from a shared pool. It starts at
+ * fh_init's num_slots, rounded up to a multiple of 8, and it adds 8 slots when all are busy, up to 1024. fh_cursor_init_no_alloc
  * takes the slot from a pool the embedder made with fh_slot_pool_create, and returns <0
  * if all of its slots are busy (skip that sample); it never allocates or blocks.
  *
@@ -107,7 +105,7 @@
  * does NOT release the old slot — fini first, or the slot leaks.
  *
  * Therefore the caller MUST guarantee fh_cursor_fini runs for every successful
- * fh_cursor_init*, INCLUDING on any fault-recovery path. If you rely on a SIGSEGV handler
+ * fh_cursor_init or fh_cursor_init_no_alloc, INCLUDING on any fault-recovery path. If you rely on a SIGSEGV handler
  * that longjmp/siglongjmps out of fh_step to survive a bad read, the recovery target must
  * be at or below the stepping scope so that fh_cursor_fini still runs afterwards;
  * otherwise the slot is never released and, over repeated faults, a fixed pool drains and
@@ -219,32 +217,24 @@ void fh_context_from_thread_state(fh_context *ctx, const void *thread_state);
  * (no modules published yet, or no slot). The walk takes a slot of the shared pool. If
  * all are busy this adds slots, and if another walk is adding slots at that moment it
  * waits for one for up to 100 ms, then fails. NOT async-signal-safe: in a signal handler,
- * or while another thread is suspended, use fh_cursor_init_no_alloc. */
-int fh_cursor_init(fh_cursor *cur, const fh_context *ctx);
-
-/* Like fh_cursor_init, with an explicit stack-read window [stack_lo, stack_hi) for the
- * walk. Pass the *target* thread's (or task's) exact stack range when unwinding a context
- * captured from another thread (suspended-target sampler) or running on an
- * embedder-managed stack — the fh_thread_register bounds only ever cover the *current*
- * thread's own pthread stack — which makes the stack reads fault-free. Passing 0, 0 (or
- * an empty range) falls back to the registered-bounds / sp-window heuristic. */
-int fh_cursor_init_bounds(fh_cursor *cur, const fh_context *ctx,
-                          uint64_t stack_lo, uint64_t stack_hi);
-
-/* Like fh_cursor_init_bounds, plus a second stack-read window [stack_lo2, stack_hi2)
- * (ignored if empty). For a context on a signal handler's alternate stack, pass that
- * stack first and the stack the signal interrupted second, so the walk continues past the
- * signal frame into the interrupted code. */
-int fh_cursor_init_bounds2(fh_cursor *cur, const fh_context *ctx,
-                           uint64_t stack_lo, uint64_t stack_hi,
-                           uint64_t stack_lo2, uint64_t stack_hi2);
+ * or while another thread is suspended, use fh_cursor_init_no_alloc.
+ *
+ * The walk reads the stack only in [stack_lo, stack_hi) and [stack_lo2, stack_hi2). Pass
+ * the exact range of the stack *ctx is on, which makes the reads fault-free. An empty
+ * first range (0, 0) falls back to the calling thread's fh_thread_register bounds, or a
+ * window above the context's sp. The second range is for a context on a signal handler's
+ * alternate stack: pass that stack first and the stack the signal interrupted second, so
+ * the walk continues past the signal frame. An empty second range is ignored. */
+int fh_cursor_init(fh_cursor *cur, const fh_context *ctx,
+                   uint64_t stack_lo, uint64_t stack_hi,
+                   uint64_t stack_lo2, uint64_t stack_hi2);
 
 /* Make a pool of num_slots slots (1 to 1024) for fh_cursor_init_no_alloc. Returns the
  * pool, a number >= 0, or <0 on failure. A pool is never freed, and at most 64 can be
  * made. NOT async-signal-safe. */
 int fh_slot_pool_create(size_t num_slots);
 
-/* Like fh_cursor_init_bounds2, but the walk takes a slot of `pool` and fails if they are
+/* Like fh_cursor_init, but the walk takes a slot of `pool` and fails if they are
  * all busy. Async-signal-safe. Size a pool for the walks that can use it at once: one
  * slot serves walks that a lock serializes. */
 int fh_cursor_init_no_alloc(fh_cursor *cur, const fh_context *ctx,

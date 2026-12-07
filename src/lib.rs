@@ -95,8 +95,7 @@ mod api {
     /// Initialize the library: allocate the shared slot pool and enumerate the
     /// currently-loaded modules (on macOS, by installing dyld's add/remove-image
     /// callbacks, which keep the set current from then on). Idempotent. `num_slots == 0`
-    /// selects a default (16); `fh_cursor_init`, `fh_cursor_init_bounds` and
-    /// `fh_cursor_init_bounds2` grow the pool. Returns 0 on success.
+    /// selects a default (16); `fh_cursor_init` grows the pool. Returns 0 on success.
     /// **Not** async-signal-safe; call once at startup.
     #[no_mangle]
     pub extern "C" fn fh_init(num_slots: usize) -> c_int {
@@ -191,40 +190,15 @@ mod api {
     /// slots to the pool if all are busy. **Not** async-signal-safe: in a signal handler,
     /// or while another thread is suspended, use `fh_cursor_init_no_alloc`.
     /// (`cur` may be uninitialized storage; the cursor layer only writes it.)
+    ///
+    /// The walk reads the stack only in `[stack_lo, stack_hi)` and
+    /// `[stack_lo2, stack_hi2)`. Pass the exact range of the stack `ctx` is on, which makes
+    /// the reads fault-free; an empty first range falls back to the calling thread's
+    /// registered bounds, or a window above the context's sp. The second range is for a
+    /// context on a signal handler's alternate stack: pass that stack first and the stack
+    /// the signal interrupted second. An empty second range is ignored.
     #[no_mangle]
-    pub extern "C" fn fh_cursor_init(cur: *mut FhCursor, ctx: *const FhContext) -> c_int {
-        if cur.is_null() || ctx.is_null() {
-            return -100;
-        }
-        crate::cursor::cursor_init(cur, ctx)
-    }
-
-    /// Like `fh_cursor_init`, with an explicit stack-read window `[stack_lo, stack_hi)`.
-    /// Pass the *target* thread's (or task's) exact stack range when unwinding a context
-    /// captured from another thread (a suspended-target sampler) or from an
-    /// embedder-managed stack — the per-thread registered bounds cannot cover those — to
-    /// make the stack reads fault-free. `0, 0` falls back to the registered-bounds /
-    /// sp-window heuristic. **Not** async-signal-safe, as `fh_cursor_init`.
-    #[no_mangle]
-    pub extern "C" fn fh_cursor_init_bounds(
-        cur: *mut FhCursor,
-        ctx: *const FhContext,
-        stack_lo: u64,
-        stack_hi: u64,
-    ) -> c_int {
-        if cur.is_null() || ctx.is_null() {
-            return -100;
-        }
-        crate::cursor::cursor_init_bounds(cur, ctx, stack_lo, stack_hi)
-    }
-
-    /// Like `fh_cursor_init_bounds`, plus a second stack-read window
-    /// `[stack_lo2, stack_hi2)` (ignored if empty). Pass the signal stack as the first
-    /// window and the interrupted stack as the second to walk from a signal handler running
-    /// on an alternate stack into the code it interrupted. **Not** async-signal-safe, as
-    /// `fh_cursor_init`.
-    #[no_mangle]
-    pub extern "C" fn fh_cursor_init_bounds2(
+    pub extern "C" fn fh_cursor_init(
         cur: *mut FhCursor,
         ctx: *const FhContext,
         stack_lo: u64,
@@ -235,7 +209,7 @@ mod api {
         if cur.is_null() || ctx.is_null() {
             return -100;
         }
-        crate::cursor::cursor_init_bounds2(cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2)
+        crate::cursor::cursor_init(cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2)
     }
 
     /// Make a pool of `num_slots` slots (1 to 1024) for `fh_cursor_init_no_alloc`. Returns
@@ -249,7 +223,7 @@ mod api {
         }
     }
 
-    /// Like `fh_cursor_init_bounds2`, but the walk claims a slot of `pool`, made with
+    /// Like `fh_cursor_init`, but the walk claims a slot of `pool`, made with
     /// `fh_slot_pool_create`, and fails if they are all busy. Async-signal-safe.
     #[no_mangle]
     pub extern "C" fn fh_cursor_init_no_alloc(
@@ -371,20 +345,7 @@ mod api_stub {
     #[no_mangle]
     pub extern "C" fn fh_context_from_thread_state(_ctx: *mut c_void, _ts: *const c_void) {}
     #[no_mangle]
-    pub extern "C" fn fh_cursor_init(_cur: *mut c_void, _ctx: *const c_void) -> c_int {
-        -1
-    }
-    #[no_mangle]
-    pub extern "C" fn fh_cursor_init_bounds(
-        _cur: *mut c_void,
-        _ctx: *const c_void,
-        _stack_lo: u64,
-        _stack_hi: u64,
-    ) -> c_int {
-        -1
-    }
-    #[no_mangle]
-    pub extern "C" fn fh_cursor_init_bounds2(
+    pub extern "C" fn fh_cursor_init(
         _cur: *mut c_void,
         _ctx: *const c_void,
         _stack_lo: u64,
