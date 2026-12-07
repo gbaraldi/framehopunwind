@@ -56,7 +56,7 @@ const CURSOR_MAGIC: u64 = 0x46_48_43_55_52_53_00_01; // "FHCURS\0\x01"
 pub struct FhCursor {
     magic: u64,
     slot: u64,
-    /// Claim nonce from [`state::claim_slot`]; must still match the slot's `seq` for
+    /// Claim nonce from [`state::claim_slot_near`]; must still match the slot's `seq` for
     /// this cursor to count as the live owner.
     nonce: u64,
     /// Reserved padding to fix the opaque-cursor ABI at 64 bytes (must match
@@ -164,7 +164,7 @@ pub fn cursor_init_bounds2(
     // SAFETY: every capture/extraction path writes all five context words.
     let ctx: FhContext = unsafe { ctx.read() };
 
-    let (slot_idx, nonce) = match state::claim_slot() {
+    let (slot_idx, nonce) = match state::claim_slot_near(arch::thread_hint()) {
         Some(c) => c,
         None => return -1, // pool exhausted; skip this sample
     };
