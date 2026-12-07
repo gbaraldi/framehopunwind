@@ -1,4 +1,5 @@
-//! The unwind cursor: the async-signal-safe read path.
+//! The unwind cursor. Async-signal-safe, except for the init functions that claim a slot
+//! of the shared pool.
 //!
 //! A `fh_cursor` is an opaque, caller-allocated handle that just references a claimed
 //! [`Slot`](crate::state::Slot) (which holds the real per-walk state + preallocated
@@ -22,19 +23,20 @@
 //! (it would conflict with the embedder's). Three consequences the caller must respect:
 //!
 //!  1. To make reads fault-free, give every walk exact mapped bounds (register the thread,
-//!     or pass the target's stack range to [`cursor_init_bounds`]); out-of-stack reads
+//!     or pass the target's stack range to [`cursor_init`] or
+//!     [`cursor_init_no_alloc`]); out-of-stack reads
 //!     then become a clean end-of-stack instead of a fault.
 //!  2. Recovering from a faulting read by `longjmp`ing out of `fh_step` (Julia's
 //!     `jl_set_safe_restore`) crosses this library's Rust frames — defined only while
 //!     they hold no pending destructors (RFC 2945). The read path is kept
 //!     destructor-free, but exact bounds are the supported configuration; the longjmp
 //!     path is best-effort.
-//!  3. A cursor holds a pooled slot from [`cursor_init`] until [`cursor_fini`]. The caller
+//!  3. A cursor holds a pooled slot from its init call until [`cursor_fini`]. The caller
 //!     MUST run `cursor_fini` for every successful init, **including on a fault-recovery
 //!     path** — the `longjmp` target must sit at or below the stepping scope so
 //!     `cursor_fini` still runs afterwards; otherwise the slot leaks and, over repeated
-//!     faults, the fixed pool drains and later `cursor_init`s fail (backtraces silently
-//!     stop). Julia satisfies this: `jl_set_safe_restore`'s `setjmp` is local to
+//!     faults, a fixed pool drains and later walks that use it fail (backtraces
+//!     silently stop). Julia satisfies this: `jl_set_safe_restore`'s `setjmp` is local to
 //!     `jl_unw_stepn`, so a caught fault returns from it and the caller still runs
 //!     `fh_cursor_fini`. Note `cursor_init` on a still-live cursor does NOT release the
 //!     old slot (it cannot read the old contents safely); fini first.
@@ -56,7 +58,7 @@ const CURSOR_MAGIC: u64 = 0x46_48_43_55_52_53_00_01; // "FHCURS\0\x01"
 pub struct FhCursor {
     magic: u64,
     slot: u64,
-    /// Claim nonce from [`state::claim_slot_near`]; must still match the slot's `seq` for
+    /// Claim nonce from [`state::claim_slot`]; must still match the slot's `seq` for
     /// this cursor to count as the live owner.
     nonce: u64,
     /// Reserved padding to fix the opaque-cursor ABI at 64 bytes (must match
@@ -104,7 +106,7 @@ impl FhCursor {
 /// that stack; a cross-thread walk (sampler unwinding a suspended target) or a walk over
 /// an embedder-managed stack (e.g. a Julia task stack) never matches and takes the
 /// fallback. Callers that know the target's exact stack range should pass it to
-/// [`cursor_init_bounds`] instead, which both covers those cases and makes the reads
+/// [`cursor_init`] instead, which both covers those cases and makes the reads
 /// fault-free. The fallback is a *bounded* window above the starting sp (the stack grows
 /// downward, so callers' frames are at higher addresses): it caps how far a stray pointer
 /// can stray but does NOT guarantee fault-freedom (the window may include unmapped pages
@@ -122,40 +124,60 @@ fn stack_window(sp: u64) -> (u64, u64) {
     }
 }
 
-/// Initialize `*cur` to unwind starting from `*ctx`. Async-signal-safe.
+/// Initialize `*cur` to unwind starting from `*ctx`. The walk claims a slot of the shared
+/// pool, which may allocate, so this is not async-signal-safe: see
+/// [`cursor_init_no_alloc`].
+///
+/// The walk reads the stack only in `[stack_lo, stack_hi)` and `[stack_lo2, stack_hi2)`.
+/// An empty first range falls back to the registered-bounds / sp-window heuristic; an
+/// empty second range is ignored. The second range is for a walk that starts on a signal
+/// stack and crosses into the stack the signal interrupted.
 ///
 /// Returns 0 on success, `<0` on failure (no published modules, or no free slot).
 /// Pointers are non-null (FFI layer checks) and correctly sized; `*cur` may be
 /// uninitialized (it is only written).
-pub fn cursor_init(cur: *mut FhCursor, ctx: *const FhContext) -> c_int {
-    cursor_init_bounds(cur, ctx, 0, 0)
-}
-
-/// Like [`cursor_init`], but with an explicit stack-read window `[stack_lo, stack_hi)`
-/// for the walk. Pass the *target* thread's (or task's) exact stack range when unwinding
-/// a context that is not the current thread's — the per-thread registered bounds cannot
-/// cover that case — which makes the stack reads fault-free. Passing `0, 0` (or an empty
-/// range) falls back to the registered-bounds / sp-window heuristic. Async-signal-safe
-/// (explicit bounds skip even the thread-local lookup).
-pub fn cursor_init_bounds(
-    cur: *mut FhCursor,
-    ctx: *const FhContext,
-    stack_lo: u64,
-    stack_hi: u64,
-) -> c_int {
-    cursor_init_bounds2(cur, ctx, stack_lo, stack_hi, 0, 0)
-}
-
-/// Like [`cursor_init_bounds`], plus a second stack-read window `[stack_lo2, stack_hi2)`
-/// (ignored if empty), for a walk that starts on a signal stack and crosses into the stack
-/// the signal interrupted. Async-signal-safe.
-pub fn cursor_init_bounds2(
+pub fn cursor_init(
     cur: *mut FhCursor,
     ctx: *const FhContext,
     stack_lo: u64,
     stack_hi: u64,
     stack_lo2: u64,
     stack_hi2: u64,
+) -> c_int {
+    cursor_init_impl(cur, ctx, stack_lo, stack_hi, stack_lo2, stack_hi2, None)
+}
+
+/// Like [`cursor_init`], but the walk claims a slot of the pool `pool`, made with
+/// [`state::create_pool`], and fails if they are all busy. Async-signal-safe.
+pub fn cursor_init_no_alloc(
+    cur: *mut FhCursor,
+    ctx: *const FhContext,
+    stack_lo: u64,
+    stack_hi: u64,
+    stack_lo2: u64,
+    stack_hi2: u64,
+    pool: usize,
+) -> c_int {
+    cursor_init_impl(
+        cur,
+        ctx,
+        stack_lo,
+        stack_hi,
+        stack_lo2,
+        stack_hi2,
+        Some(pool),
+    )
+}
+
+/// `pool`: the pool to claim the slot from, or `None` for the shared pool.
+fn cursor_init_impl(
+    cur: *mut FhCursor,
+    ctx: *const FhContext,
+    stack_lo: u64,
+    stack_hi: u64,
+    stack_lo2: u64,
+    stack_hi2: u64,
+    pool: Option<usize>,
 ) -> c_int {
     // Write-only teardown: *cur may be uninitialized C memory, so never read it — which
     // also means a still-live cursor's slot is NOT released here (fini before re-init).
@@ -164,9 +186,13 @@ pub fn cursor_init_bounds2(
     // SAFETY: every capture/extraction path writes all five context words.
     let ctx: FhContext = unsafe { ctx.read() };
 
-    let (slot_idx, nonce) = match state::claim_slot_near(arch::thread_hint()) {
+    let claimed = match pool {
+        Some(pool) => state::claim_pool_slot(pool),
+        None => state::claim_slot(arch::thread_hint()),
+    };
+    let (slot_idx, nonce) = match claimed {
         Some(c) => c,
-        None => return -1, // pool exhausted; skip this sample
+        None => return -1, // no free slot; skip this sample
     };
     let snap = state::acquire_snapshot(slot_idx);
     if snap.is_null() {

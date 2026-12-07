@@ -13,7 +13,7 @@ __attribute__((noinline)) static void do_unwind(void)
     fh_capture_context(&ctx);
 
     fh_cursor cur;
-    int rc = fh_cursor_init(&cur, &ctx);
+    int rc = fh_cursor_init(&cur, &ctx, 0, 0, 0, 0);
     if (rc != 0) { fprintf(stderr, "cursor_init failed: %d\n", rc); return; }
 
     g_n = 0;

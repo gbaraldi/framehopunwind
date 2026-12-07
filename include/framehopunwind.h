@@ -6,15 +6,16 @@
  * Two classes of entry point:
  *
  *   * Read path (async-signal-safe): fh_capture_context, fh_context_from_ucontext,
- *     fh_cursor_init, fh_step, fh_get_reg, fh_cursor_fini. Safe to call from a signal
- *     handler / profiler sampler. No allocation, no locks, no free. NOTE: fh_step reads
- *     target stack memory and, unless exact thread stack bounds were registered via
- *     fh_thread_register, the read is fault-*bounded* not fault-free; the embedder MUST
- *     install a SIGSEGV handler (Julia uses jl_set_safe_restore) to survive a bad read.
+ *     fh_context_from_thread_state, fh_cursor_init_no_alloc, fh_step, fh_get_reg and
+ *     fh_cursor_fini. Safe to call from a signal handler / profiler sampler. No
+ *     allocation, no locks, no free. fh_supported and fh_jit_register_failures only
+ *     read a value and are safe there too.
  *
- *   * Mutating path (NOT async-signal-safe): fh_init, fh_thread_register,
- *     fh_modules_refresh, fh_register_jit, fh_deregister_jit. Call off the signal path
- *     (startup, dlopen, JIT compile). They need no exclusion from concurrent walks.
+ *   * Mutating path (NOT async-signal-safe): every other entry point. fh_init, fh_fini,
+ *     fh_thread_register, fh_modules_refresh, fh_register_jit*, fh_deregister_jit*,
+ *     fh_jit_module_count, fh_slot_pool_create, and fh_cursor_init, which may add slots
+ *     for the walk. Call off the signal path (startup, dlopen, JIT compile, a walk
+ *     outside a signal handler). They need no exclusion from concurrent walks.
  *
  * ---------------------------------------------------------------------------
  * Fault & cursor-slot lifetime contract (IMPORTANT — read before consuming)
@@ -27,7 +28,8 @@
  *     that thread beforehand (records its pthread stack bounds in TLS);
  *   - cross-thread walks (a sampler unwinding a suspended target) or walks over an
  *     embedder-managed stack (e.g. a Julia task stack): the registered bounds CANNOT
- *     apply — pass the target's stack range to fh_cursor_init_bounds instead.
+ *     apply — pass the target's stack range to fh_cursor_init instead, or to
+ *     fh_cursor_init_no_alloc while the target is suspended.
  * With exact bounds, out-of-stack addresses become a clean end-of-stack instead of a
  * fault. This crate does NOT install its own SIGSEGV handler (it would conflict with the
  * embedder's, e.g. Julia's).
@@ -35,10 +37,10 @@
  * ---------------------------------------------------------------------------
  * Concurrency contract
  * ---------------------------------------------------------------------------
- * Definitions. The read path is fh_capture_context, fh_context_from_ucontext,
- * fh_cursor_init*, fh_step, fh_get_reg and fh_cursor_fini. The mutating path is every other
- * entry point, plus the loader callbacks that this library installs on macOS and Windows. A
- * suspending thread has suspended another thread and has not yet resumed it.
+ * Definitions. The read path and the mutating path are the two classes above. The
+ * mutating path also includes the loader callbacks that this library installs on macOS
+ * and Windows. A suspending thread has suspended another thread and has not yet resumed
+ * it.
  *
  * Guarantees.
  *   1. The read path acquires nothing: no lock, heap allocation, loader call, thread
@@ -84,16 +86,18 @@
  * hold values with trivial destructors, so the longjmp path is best-effort. Exact stack
  * bounds keep stack reads from faulting.
  *
- * fh_thread_register also pre-faults this library's thread-local storage. Any thread
- * that will RUN the unwinder (including sampler/listener threads that only ever unwind
- * *other* threads) must call it once off the signal/suspend path: the first TLS access
- * from a thread can otherwise allocate (dyld lazy TLV on macOS, __tls_get_addr on ELF)
- * at exactly the wrong moment.
+ * fh_thread_register records the calling thread's stack bounds in thread-local storage.
+ * An init call with an empty first stack range reads them. A thread's first access to
+ * that storage can allocate (dyld lazy TLV on macOS, __tls_get_addr on ELF), so a thread
+ * that makes such a call in a signal handler, or while it has suspended another thread,
+ * must have called fh_thread_register before. This is the thread that runs the walk, not
+ * the thread it walks. An init call with a non-empty first range does not read them.
  *
- * A cursor owns a pooled slot (a preallocated unwind cache) from fh_cursor_init until
- * fh_cursor_fini. The pool starts at fh_init's num_slots and grows by two slots for
- * each fh_thread_register, up to 1024; if it is exhausted fh_cursor_init returns <0
- * (skip that sample) — it never blocks or allocates.
+ * A cursor owns a pooled slot (a preallocated unwind cache) from its init call until
+ * fh_cursor_fini. fh_cursor_init takes the slot from the shared pool, and adds 8 slots to
+ * it when all are busy, up to 1024. fh_cursor_init_no_alloc takes the slot from a pool
+ * the embedder made with fh_slot_pool_create, and returns <0 if all of its slots are busy
+ * (skip that sample); it never allocates or blocks.
  *
  * A cursor is single-owner: do not copy the struct, share it across threads, or step it
  * concurrently. (A per-claim nonce makes fini on a stale copy or a racing double-fini a
@@ -101,19 +105,19 @@
  * does NOT release the old slot — fini first, or the slot leaks.
  *
  * Therefore the caller MUST guarantee fh_cursor_fini runs for every successful
- * fh_cursor_init, INCLUDING on any fault-recovery path. If you rely on a SIGSEGV handler
- * that longjmp/siglongjmps out of fh_step to survive a bad read, the recovery target must
- * be at or below the stepping scope so that fh_cursor_fini still runs afterwards;
- * otherwise the slot is never released and, over repeated faults, the pool drains and all
- * later fh_cursor_init calls fail (backtraces silently stop). Julia satisfies this: its
- * jl_set_safe_restore setjmp is local to jl_unw_stepn, so a caught fault returns from
- * jl_unw_stepn and the caller still runs fh_cursor_fini (jl_unw_fini).
+ * fh_cursor_init or fh_cursor_init_no_alloc, INCLUDING on any fault-recovery path. If
+ * you rely on a SIGSEGV handler that longjmp/siglongjmps out of fh_step to survive a bad
+ * read, the recovery target must be at or below the stepping scope so that fh_cursor_fini
+ * still runs afterwards; otherwise the slot is never released and, over repeated faults,
+ * a pool drains and all later walks that use it fail (backtraces silently stop). Julia
+ * satisfies this: its jl_set_safe_restore setjmp is local to jl_unw_stepn, so a caught
+ * fault returns from jl_unw_stepn and the caller still runs fh_cursor_fini (jl_unw_fini).
  *
  * Mapping to libunwind:
  *   unw_getcontext / RtlCaptureContext      -> fh_capture_context
  *   (signal ucontext_t / CONTEXT)           -> fh_context_from_ucontext
- *   unw_init_local / unw_init_local2        -> fh_cursor_init
- *   (no libunwind equivalent; sampler path) -> fh_cursor_init_bounds
+ *   unw_init_local / unw_init_local2        -> fh_cursor_init, or fh_cursor_init_no_alloc
+ *                                              where the walk cannot allocate
  *   unw_get_reg(IP/SP) + unw_step           -> fh_step  (output-then-advance)
  *   _U_dyn_register / RtlAddFunctionTable   -> fh_register_jit
  *   _U_dyn_cancel   / RtlDeleteFunctionTable-> fh_deregister_jit
@@ -163,13 +167,13 @@ int fh_supported(void);
 
 /* ---- lifecycle (NOT async-signal-safe) ---- */
 
-/* Allocate the unwinding slot pool (num_slots; 0 => default 16) and enumerate the
- * currently-loaded modules. Idempotent. Returns 0 on success. Call once at startup. */
+/* Allocate the shared slot pool and enumerate the currently-loaded modules. The pool
+ * gets num_slots slots (0 => 16), rounded up to a multiple of 8, at most 1024. Returns 0.
+ * Call once at startup. A later call can add slots to the pool, never remove them. */
 int fh_init(size_t num_slots);
 
-/* Capture per-thread state needed off the signal path (stack bounds), and grow the slot
- * pool by two slots. Call once per thread that will be unwound/profiled, before any
- * sampling. */
+/* Record the calling thread's stack bounds, for the walks this thread starts with an
+ * empty first stack range. Call once on each such thread, outside a signal handler. */
 void fh_thread_register(void);
 
 /* Re-scan loaded modules. A walk uses the set of loaded objects as of the last call. Call
@@ -207,28 +211,39 @@ void fh_context_from_ucontext(fh_context *ctx, const void *os_ctx);
  * __darwin_arm_thread_state64) — what Julia's bt_context_t holds on macOS. */
 void fh_context_from_thread_state(fh_context *ctx, const void *thread_state);
 
-/* ---- cursor (async-signal-safe read path) ---- */
+/* ---- cursor ---- */
 
-/* Initialize *cur to unwind from *ctx. Returns 0 on success, <0 on failure
- * (no modules published yet, or the slot pool is exhausted). */
-int fh_cursor_init(fh_cursor *cur, const fh_context *ctx);
+/* Initialize *cur to unwind from *ctx. Returns 0 on success, and on failure -1 if there
+ * is no slot, -2 if no module set is published yet, or -100 if cur or ctx is NULL.
+ *
+ * The walk takes a slot of the shared pool, and adds slots when all are busy. While
+ * another walk is adding slots it does not block: it retries for up to 100 ms, then
+ * fails. It fails at once when the pool is full at 1024 slots. NOT async-signal-safe: in
+ * a signal handler, or while another thread is suspended, use fh_cursor_init_no_alloc.
+ *
+ * The walk reads the stack only in [stack_lo, stack_hi) and [stack_lo2, stack_hi2). A
+ * range with lo >= hi is empty. Pass the exact range of the stack *ctx is on, which makes
+ * the reads fault-free; it is not checked against the context's sp. An empty first range
+ * falls back to the calling thread's fh_thread_register bounds if they contain the sp,
+ * else to the 16 MiB from its page up. The second range is for a context on a signal handler's
+ * alternate stack: pass that stack first and the stack the signal interrupted second, so
+ * the walk continues past the signal frame. An empty second range is ignored. */
+int fh_cursor_init(fh_cursor *cur, const fh_context *ctx,
+                   uint64_t stack_lo, uint64_t stack_hi,
+                   uint64_t stack_lo2, uint64_t stack_hi2);
 
-/* Like fh_cursor_init, with an explicit stack-read window [stack_lo, stack_hi) for the
- * walk. Pass the *target* thread's (or task's) exact stack range when unwinding a context
- * captured from another thread (suspended-target sampler) or running on an
- * embedder-managed stack — the fh_thread_register bounds only ever cover the *current*
- * thread's own pthread stack — which makes the stack reads fault-free. Passing 0, 0 (or
- * an empty range) falls back to the registered-bounds / sp-window heuristic. */
-int fh_cursor_init_bounds(fh_cursor *cur, const fh_context *ctx,
-                          uint64_t stack_lo, uint64_t stack_hi);
+/* Make a pool of num_slots slots (1 to 1024) for fh_cursor_init_no_alloc. Returns the
+ * pool, a number >= 0, or <0 on failure. A pool is never freed, and at most 64 can be
+ * made. NOT async-signal-safe. */
+int fh_slot_pool_create(size_t num_slots);
 
-/* Like fh_cursor_init_bounds, plus a second stack-read window [stack_lo2, stack_hi2)
- * (ignored if empty). For a context on a signal handler's alternate stack, pass that
- * stack first and the stack the signal interrupted second, so the walk continues past the
- * signal frame into the interrupted code. */
-int fh_cursor_init_bounds2(fh_cursor *cur, const fh_context *ctx,
-                           uint64_t stack_lo, uint64_t stack_hi,
-                           uint64_t stack_lo2, uint64_t stack_hi2);
+/* Like fh_cursor_init, but the walk takes a slot of `pool` and returns -1 if they are
+ * all busy, or if `pool` is not a pool fh_slot_pool_create returned. Async-signal-safe,
+ * given the fh_thread_register rule above for an empty first range. Size a pool for the
+ * cursors that can be open on it at once: one slot serves walks that a lock serializes. */
+int fh_cursor_init_no_alloc(fh_cursor *cur, const fh_context *ctx,
+                            uint64_t stack_lo, uint64_t stack_hi,
+                            uint64_t stack_lo2, uint64_t stack_hi2, int pool);
 
 /* Output the CURRENT frame's ip/sp into *ip and *sp, then advance one frame.
  * Returns:  >0  a frame was produced and more may follow;

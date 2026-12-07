@@ -46,7 +46,14 @@ extern "C" {
     fn fh_init(slots: usize) -> i32;
     fn fh_thread_register();
     fn fh_capture_context(ctx: *mut [u64; 5]);
-    fn fh_cursor_init_bounds(cur: *mut [u64; 8], ctx: *const [u64; 5], lo: u64, hi: u64) -> i32;
+    fn fh_cursor_init(
+        cur: *mut [u64; 8],
+        ctx: *const [u64; 5],
+        lo: u64,
+        hi: u64,
+        lo2: u64,
+        hi2: u64,
+    ) -> i32;
     fn fh_step(cur: *mut [u64; 8], ip: *mut u64, sp: *mut u64) -> i32;
     fn fh_cursor_fini(cur: *mut [u64; 8]);
 }
@@ -93,7 +100,7 @@ fn cold_walk_reaches_the_thread_entry_without_allocating() {
     let (mut ctx, mut cur) = ([0u64; 5], [0u64; 8]);
     let (init, n) = without_allocator(|| unsafe {
         fh_capture_context(&mut ctx);
-        let init = fh_cursor_init_bounds(&mut cur, &ctx, lo as u64, hi as u64);
+        let init = fh_cursor_init(&mut cur, &ctx, lo as u64, hi as u64, 0, 0);
         let mut n = 0;
         if init == 0 {
             let (mut ip, mut sp) = (0, 0);

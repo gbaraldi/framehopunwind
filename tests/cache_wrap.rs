@@ -40,7 +40,14 @@ extern "C" {
     fn fh_init(slots: usize) -> i32;
     fn fh_register_jit(eh: *const u8, len: usize, lo: u64, hi: u64) -> i32;
     fn fh_deregister_jit(lo: u64);
-    fn fh_cursor_init_bounds(cur: *mut [u64; 8], ctx: *const [u64; 5], lo: u64, hi: u64) -> i32;
+    fn fh_cursor_init(
+        cur: *mut [u64; 8],
+        ctx: *const [u64; 5],
+        lo: u64,
+        hi: u64,
+        lo2: u64,
+        hi2: u64,
+    ) -> i32;
     fn fh_step(cur: *mut [u64; 8], ip: *mut u64, sp: *mut u64) -> i32;
     fn fh_get_reg(cur: *const [u64; 8], ip: *mut u64, sp: *mut u64);
     fn fh_cursor_fini(cur: *mut [u64; 8]);
@@ -85,7 +92,7 @@ fn active_cursor_survives_generation_wrap_without_stale_rules_or_allocation() {
     unsafe {
         assert_eq!(fh_init(1), 0);
         assert_eq!(fh_register_jit(old.as_ptr(), old.len(), PC, PC + 0x100), 0);
-        assert_eq!(fh_cursor_init_bounds(&mut cur, &ctx, sp, sp + 32), 0);
+        assert_eq!(fh_cursor_init(&mut cur, &ctx, sp, sp + 32, 0, 0), 0);
         assert_eq!(fh_step(&mut cur, &mut ip, &mut out_sp), 1);
         fh_get_reg(&cur, &mut ip, &mut out_sp);
         assert_eq!(ip, stack[0]);
@@ -102,7 +109,7 @@ fn active_cursor_survives_generation_wrap_without_stale_rules_or_allocation() {
 
         for _ in 0..2 {
             let (init, step) = without_allocator(|| {
-                let init = fh_cursor_init_bounds(&mut cur, &ctx, sp, sp + 32);
+                let init = fh_cursor_init(&mut cur, &ctx, sp, sp + 32, 0, 0);
                 let step = fh_step(&mut cur, &mut ip, &mut out_sp);
                 fh_get_reg(&cur, &mut ip, &mut out_sp);
                 fh_cursor_fini(&mut cur);

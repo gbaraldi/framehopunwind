@@ -42,10 +42,10 @@ fn fp_chain(mut rbp: u64, max: usize) -> Vec<u64> {
     out
 }
 
-/// Unwind `ctx` via the public read path (eager/global unwinder), returning reported ips.
+/// Unwind `ctx` with a cursor on the shared pool, returning reported ips.
 fn unwind_via_cursor(ctx: &FhContext, max: usize) -> Vec<u64> {
     let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-    let rc = cursor::cursor_init(&mut cur, ctx);
+    let rc = cursor::cursor_init(&mut cur, ctx, 0, 0, 0, 0);
     assert!(rc == 0, "cursor_init failed: {rc}");
 
     let mut ips = Vec::new();
@@ -261,7 +261,7 @@ fn eager_self_backtrace_matches_frame_pointers() {
 /// Explicit bounds are honored verbatim: a tiny window truncates the walk cleanly, and
 /// the thread's real stack range walks as far as the default heuristic.
 #[test]
-fn cursor_init_bounds_clamps_reads() {
+fn cursor_init_clamps_reads() {
     ensure_init();
 
     let mut ctx = FhContext::zeroed();
@@ -270,8 +270,8 @@ fn cursor_init_bounds_clamps_reads() {
 
     // Window covering almost nothing above sp: the walk must stop quickly and cleanly.
     let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-    let rc = cursor::cursor_init_bounds(&mut cur, &ctx, sp & !0x7, (sp & !0x7) + 16);
-    assert_eq!(rc, 0, "cursor_init_bounds failed: {rc}");
+    let rc = cursor::cursor_init(&mut cur, &ctx, sp & !0x7, (sp & !0x7) + 16, 0, 0);
+    assert_eq!(rc, 0, "cursor_init failed: {rc}");
     let (mut ip, mut spo) = (0u64, 0u64);
     let mut frames = 0;
     for _ in 0..64 {
@@ -293,7 +293,7 @@ fn cursor_init_bounds_clamps_reads() {
     let (lo, hi) = crate::stackbounds::current();
     if lo != 0 && hi != 0 {
         let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-        let rc = cursor::cursor_init_bounds(&mut cur, &ctx, lo, hi);
+        let rc = cursor::cursor_init(&mut cur, &ctx, lo, hi, 0, 0);
         assert_eq!(rc, 0);
         let mut frames = 0;
         for _ in 0..64 {
@@ -324,13 +324,13 @@ fn stale_cursor_copy_cannot_release_reclaimed_slot() {
 
     // Claim a slot with cursor A, then duplicate the raw cursor bytes (C struct copy).
     let mut a: FhCursor = unsafe { core::mem::zeroed() };
-    assert_eq!(cursor::cursor_init(&mut a, &ctx), 0);
+    assert_eq!(cursor::cursor_init(&mut a, &ctx, 0, 0, 0, 0), 0);
     let mut stale: FhCursor = unsafe { core::ptr::read(&a) };
 
     // Release A; its slot returns to the pool and may be re-claimed by B.
     cursor::cursor_fini(&mut a);
     let mut b: FhCursor = unsafe { core::mem::zeroed() };
-    assert_eq!(cursor::cursor_init(&mut b, &ctx), 0);
+    assert_eq!(cursor::cursor_init(&mut b, &ctx, 0, 0, 0, 0), 0);
 
     // Stale copy: valid magic + slot, retired nonce — must not release the slot.
     cursor::cursor_fini(&mut stale);
@@ -731,6 +731,8 @@ mod signal_frame {
     static ALT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     static STACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     static INTERRUPTED_IP: AtomicU64 = AtomicU64::new(0);
+    // The handler's walk cannot allocate, so it has its own slot.
+    static POOL: AtomicUsize = AtomicUsize::new(usize::MAX);
 
     extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
         // SAFETY: the kernel passes a valid ucontext_t to an SA_SIGINFO handler.
@@ -743,13 +745,14 @@ mod signal_frame {
         let mut ctx = FhContext::zeroed();
         capture::fh_capture_context(&mut ctx);
         let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-        let rc = cursor::cursor_init_bounds2(
+        let rc = cursor::cursor_init_no_alloc(
             &mut cur,
             &ctx,
             ALT[0].load(Ordering::Relaxed),
             ALT[1].load(Ordering::Relaxed),
             STACK[0].load(Ordering::Relaxed),
             STACK[1].load(Ordering::Relaxed),
+            POOL.load(Ordering::Relaxed),
         );
         if rc != 0 {
             return;
@@ -818,6 +821,7 @@ mod signal_frame {
             };
             let mut old_ss: libc::stack_t = core::mem::zeroed();
             assert_eq!(libc::sigaltstack(&ss, &mut old_ss), 0);
+            POOL.store(state::create_pool(1).unwrap(), Ordering::Relaxed);
             let mut sa: libc::sigaction = core::mem::zeroed();
             sa.sa_sigaction = handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
@@ -913,32 +917,6 @@ fn jit_registration_cost() {
     }
 }
 
-/// The slot pool starts small and grows as threads register.
-#[test]
-fn slot_pool_grows_with_registered_threads() {
-    ensure_init();
-    for _ in 0..10 {
-        state::thread_registered();
-    }
-    // At least 16 + 2 * 10 slots now exist; other tests may hold a few at any moment.
-    let mut claimed = Vec::new();
-    while let Some(c) = state::claim_slot() {
-        claimed.push(c);
-        if claimed.len() == 30 {
-            break;
-        }
-    }
-    assert_eq!(claimed.len(), 30, "pool did not grow");
-    let mut indices: Vec<usize> = claimed.iter().map(|&(i, _)| i).collect();
-    indices.sort_unstable();
-    indices.dedup();
-    assert_eq!(indices.len(), claimed.len(), "a slot was claimed twice");
-    for (i, nonce) in claimed {
-        assert!(state::nonce_matches(i, nonce));
-        state::release_slot(i, nonce);
-    }
-}
-
 /// Claims that start the scan at different slots wrap around the pool, and never hand out
 /// a slot twice.
 #[test]
@@ -948,7 +926,7 @@ fn claims_from_any_start_are_distinct() {
     let mut claimed = Vec::new();
     for k in 0..12u64 {
         // Spread the start over the whole pool, including its last slots.
-        if let Some(c) = state::claim_slot_near(k.wrapping_mul(0x1234_5678_9abc_def1)) {
+        if let Some(c) = state::scan_slots(k.wrapping_mul(0x1234_5678_9abc_def1)) {
             claimed.push(c);
         }
     }
@@ -988,7 +966,7 @@ fn thread_hint_identifies_the_thread() {
 #[cfg(unix)]
 #[test]
 fn unknown_register_falls_back_to_the_frame_pointer() {
-    use crate::api::{fh_cursor_fini, fh_cursor_init_bounds, fh_get_reg, fh_init, fh_step};
+    use crate::api::{fh_cursor_fini, fh_cursor_init, fh_get_reg, fh_init, fh_step};
 
     let (text_lo, caller_ip) = (0x33_0000_0000u64, 0x34_0000_0000u64);
     // As `synthetic_eh_frame`, with an FDE that says: CFA = rbx + 16, return address at
@@ -1023,7 +1001,7 @@ fn unknown_register_falls_back_to_the_frame_pointer() {
     );
     // SAFETY: an all-zero cursor is the state before fh_cursor_init.
     let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-    assert_eq!(fh_cursor_init_bounds(&mut cur, &ctx, sp, sp + 48), 0);
+    assert_eq!(fh_cursor_init(&mut cur, &ctx, sp, sp + 48, 0, 0), 0);
     let (mut ip, mut out_sp) = (0, 0);
     assert_eq!(fh_step(&mut cur, &mut ip, &mut out_sp), 1);
     fh_get_reg(&cur, &mut ip, &mut out_sp);
@@ -1037,7 +1015,7 @@ fn unknown_register_falls_back_to_the_frame_pointer() {
 #[cfg(unix)]
 #[test]
 fn frame_pointer_below_sp_is_not_read() {
-    use crate::api::{fh_cursor_fini, fh_cursor_init_bounds, fh_init, fh_step};
+    use crate::api::{fh_cursor_fini, fh_cursor_init, fh_init, fh_step};
 
     // SAFETY: plain libc calls on a new mapping, which is never freed.
     let lo = unsafe {
@@ -1065,7 +1043,7 @@ fn frame_pointer_below_sp_is_not_read() {
     assert_eq!(fh_init(0), 0);
     // SAFETY: an all-zero cursor is the state before fh_cursor_init.
     let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-    assert_eq!(fh_cursor_init_bounds(&mut cur, &ctx, lo, hi), 0);
+    assert_eq!(fh_cursor_init(&mut cur, &ctx, lo, hi, 0, 0), 0);
     let (mut out_ip, mut out_sp) = (0, 0);
     assert_eq!(fh_step(&mut cur, &mut out_ip, &mut out_sp), 0);
     assert_eq!((out_ip, out_sp), (ip, sp));
@@ -1077,7 +1055,7 @@ fn frame_pointer_below_sp_is_not_read() {
 #[cfg(all(unix, target_arch = "x86_64"))]
 #[test]
 fn second_window_below_sp_is_read() {
-    use crate::api::{fh_cursor_fini, fh_cursor_init_bounds2, fh_get_reg, fh_init, fh_step};
+    use crate::api::{fh_cursor_fini, fh_cursor_init, fh_get_reg, fh_init, fh_step};
 
     let (text_lo, caller_ip) = (0x31_0000_0000u64, 0x32_0000_0000u64);
     // As `synthetic_eh_frame`, with an FDE that says: CFA = [rbp], return address at
@@ -1117,10 +1095,7 @@ fn second_window_below_sp_is_read() {
     );
     // SAFETY: an all-zero cursor is the state before fh_cursor_init.
     let mut cur: FhCursor = unsafe { core::mem::zeroed() };
-    assert_eq!(
-        fh_cursor_init_bounds2(&mut cur, &ctx, mid, mid + 2048, lo, mid),
-        0
-    );
+    assert_eq!(fh_cursor_init(&mut cur, &ctx, mid, mid + 2048, lo, mid), 0);
     let (mut ip, mut out_sp) = (0, 0);
     assert_eq!(fh_step(&mut cur, &mut ip, &mut out_sp), 1);
     fh_get_reg(&cur, &mut ip, &mut out_sp);

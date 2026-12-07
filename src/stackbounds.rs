@@ -83,6 +83,6 @@ unsafe fn query_bounds() -> (u64, u64) {
 unsafe fn query_bounds() -> (u64, u64) {
     // Windows: the sampler unwinds a *different* (suspended) thread, so current-thread
     // TIB bounds would never match the walk's sp; callers should use
-    // fh_cursor_init_bounds instead. Return unknown (registration still pre-faults TLS).
+    // fh_cursor_init instead. Return unknown (registration still pre-faults TLS).
     (0, 0)
 }

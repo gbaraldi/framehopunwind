@@ -38,7 +38,7 @@ static void walk_from(const fh_context *ctx)
     fh_cursor cur;
     walk_in_range = 0;
     walk_after_range = 0;
-    walk_rc = fh_cursor_init_bounds(&cur, ctx, stack_lo, stack_hi);
+    walk_rc = fh_cursor_init(&cur, ctx, stack_lo, stack_hi, 0, 0);
     if (walk_rc != 0)
         return;
     uint64_t ip = 0, sp = 0;
