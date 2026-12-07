@@ -27,7 +27,7 @@ use std::sync::Mutex;
 
 use framehop::{CacheNative, FrameAddress, MustNotAllocateDuringUnwind, UnwindRegsNative};
 
-use crate::modlist::{ModuleList, ModuleMemo};
+use crate::modlist::ModuleList;
 
 /// Unwind-section and code bytes, read in place (see "Module lifetime" in the header).
 pub type Bytes = &'static [u8];
@@ -58,8 +58,6 @@ unsafe impl Sync for Snapshot {}
 /// enclosing [`Slot`] (guaranteed by `in_use`), so interior mutability is sound.
 pub struct SlotInner {
     pub cache: Cache,
-    /// The modules of addresses that walks in this slot looked up, by snapshot id.
-    pub module_memo: ModuleMemo,
     pub regs: UnwindRegsNative,
     pub cur_addr: FrameAddress,
     pub cur_ip: u64,
@@ -131,7 +129,6 @@ impl Slot {
 fn placeholder_inner() -> SlotInner {
     SlotInner {
         cache: Cache::default(),
-        module_memo: ModuleMemo::new(),
         regs: super::arch::make_regs(&super::arch::FhContext::zeroed(), u64::MAX),
         cur_addr: FrameAddress::from_instruction_pointer(0),
         cur_ip: 0,

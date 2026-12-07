@@ -338,11 +338,8 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
     #[cfg(target_arch = "aarch64")]
     let (lr, sp, fp) = (inner.regs.lr(), inner.regs.sp(), inner.regs.fp());
     // SAFETY: a snapshot's id is not 0 and no other snapshot has it.
-    let module = unsafe {
-        inner
-            .module_memo
-            .find(&snap.unw, snap.id, cur_addr.address_for_lookup())
-    };
+    let module =
+        unsafe { crate::modlist::MEMO.find(&snap.unw, snap.id, cur_addr.address_for_lookup()) };
     let result = UnwinderNative::unwind_frame_with_module(
         module,
         cur_addr,
