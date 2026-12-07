@@ -23,9 +23,11 @@
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use framehop::{CacheNative, FrameAddress, MustNotAllocateDuringUnwind, UnwindRegsNative};
+use framehop::{
+    CacheNative, FrameAddress, MustNotAllocateDuringUnwind, SharedCacheNative, UnwindRegsNative,
+};
 
 use crate::modlist::{ModuleList, ModuleMemo};
 
@@ -35,8 +37,18 @@ pub type Bytes = &'static [u8];
 /// The module set that walks look addresses up in.
 pub type Unw = ModuleList;
 /// The native-arch framehop cache, preallocated per slot. It does not allocate during
-/// unwinding.
+/// unwinding. It holds the slot's DWARF scratch space, and shares the rule cache with all
+/// other slots (see [`shared_rules`]).
 pub type Cache = CacheNative<MustNotAllocateDuringUnwind>;
+
+/// The rule cache all slots share. Created on first use, off the signal path. Its
+/// lookups and inserts never wait, so walks in any context can use it.
+fn shared_rules() -> Arc<SharedCacheNative> {
+    static SHARED: OnceLock<Arc<SharedCacheNative>> = OnceLock::new();
+    SHARED
+        .get_or_init(|| Arc::new(SharedCacheNative::new()))
+        .clone()
+}
 
 /// An immutable published view of the module set. Never mutated after publication.
 pub struct Snapshot {
@@ -130,7 +142,7 @@ impl Slot {
 
 fn placeholder_inner() -> SlotInner {
     SlotInner {
-        cache: Cache::default(),
+        cache: Cache::with_shared(shared_rules()),
         module_memo: ModuleMemo::new(),
         regs: super::arch::make_regs(&super::arch::FhContext::zeroed(), u64::MAX),
         cur_addr: FrameAddress::from_instruction_pointer(0),

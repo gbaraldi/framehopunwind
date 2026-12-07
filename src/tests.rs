@@ -862,6 +862,147 @@ mod signal_frame {
     }
 }
 
+/// All slots share one rule cache. Walks on several threads, and walks from signal handlers
+/// which interrupt those walks at any point (also in the middle of a cache insert), must
+/// still each produce the right frames.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod shared_rule_cache {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    const WALKERS: usize = 4;
+    /// Walkers run until the handlers have made this many walks.
+    const HANDLER_WALK_TARGET: usize = 5_000;
+    /// Walkers stop after this long even if the handlers made fewer walks.
+    const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    static HANDLER_WALKS: AtomicUsize = AtomicUsize::new(0);
+    static HANDLER_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+    static HANDLER_FAILURES: AtomicUsize = AtomicUsize::new(0);
+    static FIRST_FAILURE_IP: AtomicU64 = AtomicU64::new(0);
+
+    /// Walk from the handler, and check that the walk steps through the signal frame to
+    /// the exact instruction the signal interrupted. Allocation-free.
+    extern "C" fn handler(_sig: libc::c_int, _info: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+        // SAFETY: the kernel passes a valid ucontext_t to an SA_SIGINFO handler.
+        let mcontext = unsafe { &(*(uc as *const libc::ucontext_t)).uc_mcontext };
+        let interrupted = mcontext.gregs[libc::REG_RIP as usize] as u64;
+        let mut ctx = FhContext::zeroed();
+        capture::fh_capture_context(&mut ctx);
+        let mut cur: FhCursor = unsafe { core::mem::zeroed() };
+        if cursor::cursor_init(&mut cur, &ctx) != 0 {
+            HANDLER_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let (mut ip, mut sp) = (0u64, 0u64);
+        let mut found = false;
+        for _ in 0..64 {
+            let more = cursor::step(&mut cur, &mut ip, &mut sp);
+            found |= ip == interrupted;
+            if more <= 0 {
+                break;
+            }
+        }
+        cursor::cursor_fini(&mut cur);
+        HANDLER_WALKS.fetch_add(1, Ordering::Relaxed);
+        if !found {
+            HANDLER_FAILURES.fetch_add(1, Ordering::Relaxed);
+            let _ = FIRST_FAILURE_IP.compare_exchange(
+                0,
+                interrupted,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[test]
+    fn walks_stay_correct_while_signal_walks_share_the_cache() {
+        ensure_init();
+        unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR2, &sa, core::ptr::null_mut()),
+                0
+            );
+        }
+
+        let tids: Arc<Vec<AtomicU64>> = Arc::new((0..WALKERS).map(|_| AtomicU64::new(0)).collect());
+        let done = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(WALKERS + 1));
+        // Walkers exit only after the signaller has stopped, so no signal targets an
+        // exited thread.
+        let finished = Arc::new(Barrier::new(WALKERS + 1));
+
+        let walkers: Vec<_> = (0..WALKERS)
+            .map(|i| {
+                let (tids, done) = (tids.clone(), done.clone());
+                let (started, finished) = (started.clone(), finished.clone());
+                std::thread::spawn(move || {
+                    crate::stackbounds::register_current_thread();
+                    crate::state::thread_registered();
+                    tids[i].store(unsafe { libc::pthread_self() } as u64, Ordering::Release);
+                    started.wait();
+                    let start = std::time::Instant::now();
+                    let mut n = 0;
+                    while HANDLER_WALKS.load(Ordering::Relaxed) < HANDLER_WALK_TARGET
+                        && start.elapsed() < TIME_LIMIT
+                    {
+                        n += 1;
+                        let (fh, fp) = depth_a();
+                        assert_frames_match(&format!("walker {i} walk {n}"), &fh, &fp, 3);
+                    }
+                    done.fetch_add(1, Ordering::Release);
+                    finished.wait();
+                })
+            })
+            .collect();
+
+        let stop = AtomicBool::new(false);
+        started.wait();
+        let mut sent = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            for tid in tids.iter() {
+                unsafe {
+                    libc::pthread_kill(
+                        tid.load(Ordering::Acquire) as libc::pthread_t,
+                        libc::SIGUSR2,
+                    )
+                };
+                sent += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(5));
+            if done.load(Ordering::Acquire) == WALKERS {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        finished.wait();
+        let results: Vec<_> = walkers.into_iter().map(|w| w.join()).collect();
+
+        let walks = HANDLER_WALKS.load(Ordering::Relaxed);
+        let failures = HANDLER_FAILURES.load(Ordering::Relaxed);
+        let skipped = HANDLER_SKIPPED.load(Ordering::Relaxed);
+        eprintln!("signals sent: {sent}, handler walks: {walks}, skipped: {skipped}, failures: {failures}");
+        for r in results {
+            r.expect("a walker thread produced wrong frames");
+        }
+        assert!(
+            walks >= HANDLER_WALK_TARGET,
+            "too few handler walks ({walks}) to test anything"
+        );
+        assert_eq!(
+            failures,
+            0,
+            "{failures} handler walks missed the interrupted ip (first: {:#x})",
+            FIRST_FAILURE_IP.load(Ordering::Relaxed)
+        );
+    }
+}
+
 /// A second registration at the same `text_lo` fails until the first is deregistered.
 #[test]
 fn jit_registration_requires_deregistration() {

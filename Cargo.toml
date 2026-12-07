@@ -42,6 +42,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_SystemInformation",
 ] }
 
+# Prototype: framehop 0.17.2 with a rule cache shared by all slots (see
+# vendor/framehop/src/rule_cache.rs).
+[patch.crates-io]
+framehop = { path = "vendor/framehop" }
+
 [profile.release]
 # Keep frame pointers and debug info: this library is itself part of the unwinder
 # and is frequently on the stack during sampling.
