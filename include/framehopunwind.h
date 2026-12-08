@@ -263,6 +263,20 @@ void fh_deregister_jit(uint64_t text_lo);
  * deregister_eh_frames(Addr, Size), which only retains Addr. */
 void fh_deregister_jit_eh_frame(const uint8_t *eh_frame);
 
+#ifdef __APPLE__
+/* ---- Mach-O images mapped without dyld (NOT async-signal-safe) ---- */
+
+/* Add a Mach-O image that the caller mapped itself, which dyld's add-image callbacks do
+ * not report. header is the image's mach_header_64 in memory, slide the difference between
+ * its addresses and those it was linked at. The image must stay mapped and unchanged until
+ * it is deregistered. Returns 0 on success, <0 if header is not a 64-bit Mach-O image. */
+int fh_register_macho_image(const void *header, uint64_t slide);
+
+/* Drop an image added with fh_register_macho_image, while it is still mapped. Walks that
+ * started before this call may still read it, so unmap it only once none can be running. */
+void fh_deregister_macho_image(const void *header, uint64_t slide);
+#endif
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif
