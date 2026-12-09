@@ -313,6 +313,113 @@ fn cursor_init_clamps_reads() {
     }
 }
 
+/// The number of frames a walk of `ctx` reports with the first range `[lo, hi)`.
+fn count_frames(ctx: &FhContext, lo: u64, hi: u64, check_reads: bool) -> usize {
+    let mut cur: FhCursor = unsafe { core::mem::zeroed() };
+    assert_eq!(cursor::cursor_init(&mut cur, ctx, lo, hi, 0, 0), 0);
+    if check_reads {
+        assert_eq!(cursor::cursor_check_reads(&mut cur), 0);
+    }
+    let (mut ip, mut sp) = (0u64, 0u64);
+    let mut frames = 0;
+    for _ in 0..64 {
+        let more = cursor::step(&mut cur, &mut ip, &mut sp);
+        if ip != 0 {
+            frames += 1;
+        }
+        if more <= 0 {
+            break;
+        }
+    }
+    cursor::cursor_fini(&mut cur);
+    frames
+}
+
+/// A walk that checks its reads goes as far with no range, or with one that covers
+/// almost nothing, as a walk that has the range of the stack.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    windows
+))]
+#[test]
+fn checked_reads_walk_without_a_range() {
+    ensure_init();
+    assert!(crate::readable::checks());
+
+    let mut ctx = FhContext::zeroed();
+    capture::fh_capture_context(&mut ctx);
+    let sp = crate::arch::context_sp(&ctx) & !0x7;
+
+    let full = count_frames(&ctx, 0, 0, false);
+    assert!(
+        full >= 3,
+        "the default walk should unwind, got {full} frames"
+    );
+    assert_eq!(count_frames(&ctx, sp, sp + 16, true), full);
+    assert_eq!(count_frames(&ctx, 0, 0, true), full);
+}
+
+/// A walk that checks its reads does not read the first block of the address space.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos",
+    windows
+))]
+#[test]
+fn checked_reads_refuse_the_null_block() {
+    ensure_init();
+    static NOT_CODE: u64 = 0;
+    let mut ctx = FhContext::zeroed();
+    ctx.r[0] = &NOT_CODE as *const u64 as u64;
+    ctx.r[1] = 8;
+    ctx.r[2] = 16;
+    assert!(count_frames(&ctx, 0, 0, true) <= 1);
+}
+
+/// The OS is asked about a block, and says no for one that cannot be read.
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+#[test]
+fn unreadable_blocks_are_refused() {
+    use crate::readable::{block_is_readable, BLOCK};
+    assert!(crate::readable::checks());
+    let len = 3 * 65536;
+    // SAFETY: a fresh private mapping.
+    let map = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(map, libc::MAP_FAILED);
+    let base = map as u64;
+    // SAFETY: the range lies in the mapping above, on 64 KiB boundaries.
+    unsafe {
+        assert_eq!(
+            libc::mprotect((base + 65536) as *mut _, 65536, libc::PROT_NONE),
+            0
+        );
+    }
+    // SAFETY: errno is thread-local.
+    unsafe { *crate::readable::errno_location() = libc::ENOENT };
+    assert!(block_is_readable(base));
+    assert!(block_is_readable(base + 65536 - BLOCK));
+    assert!(!block_is_readable(base + 65536));
+    // No user code is mapped at the top of the address space.
+    assert!(!block_is_readable(!(BLOCK - 1)));
+    assert!(!block_is_readable(0));
+    // SAFETY: errno is thread-local.
+    assert_eq!(unsafe { *crate::readable::errno_location() }, libc::ENOENT);
+    // SAFETY: the two parts of the mapping that are left.
+    unsafe { libc::munmap(map, len) };
+}
+
 /// Fini on a byte copy of an already-fini'd cursor must be a no-op (the stale nonce
 /// loses the release CAS), even if the slot was re-claimed by a new walk.
 #[test]

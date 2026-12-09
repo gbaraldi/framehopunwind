@@ -205,11 +205,13 @@ fn cursor_init_impl(
     let max_code = unsafe { (*snap).max_code_addr };
     let mask = ptr_auth_mask(max_code);
 
-    let sp0 = arch::context_sp(&ctx);
-    let (lo, hi) = if stack_lo < stack_hi {
-        (stack_lo, stack_hi) // explicit, trusted verbatim; no TLS touched
+    // An empty first range is replaced in the first step, unless the walk checks its
+    // reads by then.
+    let picked = stack_lo >= stack_hi;
+    let (lo, hi) = if picked {
+        (0, 0)
     } else {
-        stack_window(sp0)
+        (stack_lo, stack_hi) // explicit, trusted verbatim; no TLS touched
     };
 
     // Populate the slot's per-walk state.
@@ -229,6 +231,8 @@ fn cursor_init_impl(
     inner.snapshot = snap;
     inner.stack_lo = lo;
     inner.stack_hi = hi;
+    inner.picked = picked;
+    inner.checked = false;
     (inner.stack_lo2, inner.stack_hi2) = if stack_lo2 < stack_hi2 {
         (stack_lo2, stack_hi2)
     } else {
@@ -306,6 +310,9 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
     // SAFETY: `snapshot` is hazard-protected for this slot until fini.
     let snap: &Snapshot = unsafe { &*inner.snapshot };
 
+    if inner.picked && !inner.checked && inner.stack_hi == 0 {
+        (inner.stack_lo, inner.stack_hi) = stack_window(inner.regs.sp());
+    }
     let stack_lo = inner.stack_lo;
     let stack_hi = inner.stack_hi;
     let stack_lo2 = inner.stack_lo2;
@@ -325,6 +332,9 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
     } else {
         (stack_lo.max(sp_floor), stack_lo2)
     };
+    let checked = inner.checked;
+    let blocks = &mut inner.blocks;
+    let next_block = &mut inner.next_block;
     let mut read_stack = move |addr: u64| -> Result<u64, ()> {
         // Bounded + aligned read of the target stack. This caps how far a stray pointer
         // can reach but is fault-*bounded*, not fault-free: with only the SP-derived
@@ -333,12 +343,37 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
         let end = addr.saturating_add(8);
         let in_window = addr >= stack_lo && end <= stack_hi;
         let in_window2 = addr >= stack_lo2 && end <= stack_hi2;
-        if !(in_window || in_window2) || (addr & 0x7) != 0 {
+        if (addr & 0x7) != 0 {
             return Err(());
         }
-        // SAFETY: addr is within the thread's stack window and 8-aligned. With exact
-        // registered bounds this never faults; with the fallback window a residual fault is
-        // possible and is the embedder's SIGSEGV handler's responsibility.
+        if !(in_window || in_window2) {
+            // An aligned read lies in one block.
+            let block = addr & !(crate::readable::BLOCK - 1);
+            // No entry of `blocks` is the first block: 0 marks an unused one.
+            if !checked || block == 0 {
+                return Err(());
+            }
+            // Most reads are in the block of the read before, which is kept first.
+            if blocks[0] != block {
+                let i = match blocks.iter().position(|&b| b == block) {
+                    Some(i) => i,
+                    None => {
+                        if !crate::readable::block_is_readable(block) {
+                            return Err(());
+                        }
+                        let i = 1 + *next_block as usize;
+                        *next_block = (*next_block + 1) % (state::CHECKED_BLOCKS as u8 - 1);
+                        blocks[i] = block;
+                        i
+                    }
+                };
+                blocks.swap(0, i);
+            }
+        }
+        // SAFETY: addr is 8-aligned, and within a stack window or a block the OS said is
+        // readable. With exact bounds this never faults. With the fallback window, or if
+        // the block is unmapped after the OS was asked, a fault is possible and is the
+        // embedder's SIGSEGV handler's responsibility.
         Ok(unsafe { core::ptr::read_volatile(addr as *const u64) })
     };
 
@@ -421,6 +456,36 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
             0
         }
     }
+}
+
+/// Let the walk of `*cur` also read outside its stack ranges, in memory that the OS says
+/// is readable, and drop a first range that this library would pick. The walk asks the OS
+/// once for each 4 KiB block it reads, and remembers 16 of them. Returns 0, -1 if the
+/// cursor is not live, or -2 with the walk unchanged if the OS cannot be asked.
+/// Async-signal-safe.
+pub fn cursor_check_reads(cur: *mut FhCursor) -> c_int {
+    // SAFETY: non-null (FFI layer); copy out (see `step`).
+    let c: FhCursor = unsafe { cur.read() };
+    if !c.is_live() {
+        return -1;
+    }
+    let slot = match state::slot(c.slot as usize) {
+        Some(s) => s,
+        None => return -1,
+    };
+    if !crate::readable::checks() {
+        return -2;
+    }
+    // SAFETY: live owner (nonce checked) until fini.
+    let inner = unsafe { slot.inner_mut() };
+    if inner.picked {
+        inner.stack_lo = 0;
+        inner.stack_hi = 0;
+    }
+    inner.checked = true;
+    inner.blocks = [0; state::CHECKED_BLOCKS];
+    inner.next_block = 0;
+    0
 }
 
 /// Read the current ip/sp without advancing (mirrors `jl_unw_get` on an initialized
