@@ -72,7 +72,18 @@ pub struct SlotInner {
     /// on a signal stack.
     pub stack_lo2: u64,
     pub stack_hi2: u64,
+    /// The caller gave no first window. This library picks one in the first step.
+    pub picked: bool,
+    /// The walk also reads outside its windows, in blocks the OS says are readable.
+    pub checked: bool,
+    /// The blocks found readable in this walk, or 0.
+    pub blocks: [u64; CHECKED_BLOCKS],
+    /// The next block replaces entry `1 + next_block` of `blocks`.
+    pub next_block: u8,
 }
+
+/// The number of checked blocks a walk remembers.
+pub const CHECKED_BLOCKS: usize = 16;
 
 /// A reusable unwinding slot: a hazard cell + a preallocated cache + per-walk state.
 ///
@@ -139,6 +150,10 @@ fn placeholder_inner() -> SlotInner {
         stack_hi: 0,
         stack_lo2: 0,
         stack_hi2: 0,
+        picked: false,
+        checked: false,
+        blocks: [0; CHECKED_BLOCKS],
+        next_block: 0,
     }
 }
 

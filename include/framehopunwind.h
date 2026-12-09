@@ -6,8 +6,8 @@
  * Two classes of entry point:
  *
  *   * Read path (async-signal-safe): fh_capture_context, fh_context_from_ucontext,
- *     fh_context_from_thread_state, fh_cursor_init_no_alloc, fh_step, fh_get_reg and
- *     fh_cursor_fini. Safe to call from a signal handler / profiler sampler. No
+ *     fh_context_from_thread_state, fh_cursor_init_no_alloc, fh_cursor_check_reads,
+ *     fh_step, fh_get_reg and fh_cursor_fini. Safe to call from a signal handler / profiler sampler. No
  *     allocation, no locks, no free. fh_supported and fh_jit_register_failures only
  *     read a value and are safe there too.
  *
@@ -29,7 +29,9 @@
  *   - cross-thread walks (a sampler unwinding a suspended target) or walks over an
  *     embedder-managed stack (e.g. a Julia task stack): the registered bounds CANNOT
  *     apply — pass the target's stack range to fh_cursor_init instead, or to
- *     fh_cursor_init_no_alloc while the target is suspended.
+ *     fh_cursor_init_no_alloc while the target is suspended;
+ *   - a stack whose range is not known for certain: call fh_cursor_check_reads, and the
+ *     walk asks the OS before it reads outside the ranges it was given.
  * With exact bounds, out-of-stack addresses become a clean end-of-stack instead of a
  * fault. This crate does NOT install its own SIGSEGV handler (it would conflict with the
  * embedder's, e.g. Julia's).
@@ -87,11 +89,12 @@
  * bounds keep stack reads from faulting.
  *
  * fh_thread_register records the calling thread's stack bounds in thread-local storage.
- * An init call with an empty first stack range reads them. A thread's first access to
- * that storage can allocate (dyld lazy TLV on macOS, __tls_get_addr on ELF), so a thread
- * that makes such a call in a signal handler, or while it has suspended another thread,
- * must have called fh_thread_register before. This is the thread that runs the walk, not
- * the thread it walks. An init call with a non-empty first range does not read them.
+ * The first fh_step of a walk with an empty first stack range reads them, unless
+ * fh_cursor_check_reads returned 0 for it. A thread's first access to that storage can
+ * allocate (dyld lazy TLV on macOS, __tls_get_addr on ELF), so a thread that makes such
+ * a call in a signal handler, or while it has suspended another thread, must have called
+ * fh_thread_register before. This is the thread that runs the walk, not the thread it
+ * walks. A walk with a non-empty first range does not read them.
  *
  * A cursor owns a pooled slot (a preallocated unwind cache) from its init call until
  * fh_cursor_fini. fh_cursor_init takes the slot from the shared pool, and adds 8 slots to
@@ -244,6 +247,16 @@ int fh_slot_pool_create(size_t num_slots);
 int fh_cursor_init_no_alloc(fh_cursor *cur, const fh_context *ctx,
                             uint64_t stack_lo, uint64_t stack_hi,
                             uint64_t stack_lo2, uint64_t stack_hi2, int pool);
+
+/* Let the walk of *cur also read outside its stack ranges, in memory that the OS says is
+ * readable. Call it after the init call, for a stack whose range is not known for
+ * certain. An empty first range then stays empty: pass only ranges known to be readable.
+ * The walk asks the OS once for each 4 KiB block that it reads outside the ranges, which
+ * costs a system call, and remembers 16 of them. A read can still fault if another
+ * thread unmaps a block after the OS was asked.
+ * Returns 0, -1 if *cur is not live, -100 if cur is NULL, or -2 if the OS cannot be asked
+ * on this system; the walk is then as the init call left it. */
+int fh_cursor_check_reads(fh_cursor *cur);
 
 /* Output the CURRENT frame's ip/sp into *ip and *sp, then advance one frame.
  * Returns:  >0  a frame was produced and more may follow;

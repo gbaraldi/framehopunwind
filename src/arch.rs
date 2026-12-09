@@ -37,6 +37,7 @@ pub fn context_ip(ctx: &FhContext) -> u64 {
 }
 
 /// The stack pointer of the captured frame.
+#[cfg(test)]
 #[inline]
 pub fn context_sp(ctx: &FhContext) -> u64 {
     ctx.r[1]

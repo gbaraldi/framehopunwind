@@ -16,7 +16,8 @@
 //! ## Async-signal-safety
 //!
 //! The **read path** — [`fh_capture_context`], [`fh_context_from_ucontext`],
-//! [`fh_cursor_init_no_alloc`], [`fh_step`], [`fh_get_reg`], [`fh_cursor_fini`] — is
+//! [`fh_cursor_init_no_alloc`], [`fh_cursor_check_reads`], [`fh_step`], [`fh_get_reg`],
+//! [`fh_cursor_fini`] — is
 //! async-signal-safe: no allocation, no locks, no `free`. The **mutating path**
 //! ([`fh_init`], [`fh_register_jit`], [`fh_modules_refresh`], [`fh_cursor_init`], …) is not, and is meant to
 //! run off the signal path (JIT compile time, dlopen, startup). It needs no exclusion from
@@ -41,6 +42,8 @@ mod cursor;
 mod modlist;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod modules;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod readable;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod sigreturn;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -266,6 +269,18 @@ mod api {
         crate::cursor::get_reg(cur, ip, sp);
     }
 
+    /// Let the walk also read outside its stack ranges, in memory that the OS says is
+    /// readable, and drop a first range that this library would pick. Returns 0, -1 if
+    /// the cursor is not live, or -2 with the walk unchanged if the OS cannot be asked.
+    /// Async-signal-safe.
+    #[no_mangle]
+    pub extern "C" fn fh_cursor_check_reads(cur: *mut FhCursor) -> c_int {
+        if cur.is_null() {
+            return -100;
+        }
+        crate::cursor::cursor_check_reads(cur)
+    }
+
     /// Release the cursor's slot. Idempotent; async-signal-safe. Julia must call this when
     /// it stops stepping (the cursor owns a pooled slot until then).
     #[no_mangle]
@@ -377,6 +392,10 @@ mod api_stub {
     }
     #[no_mangle]
     pub extern "C" fn fh_get_reg(_cur: *const c_void, _ip: *mut u64, _sp: *mut u64) {}
+    #[no_mangle]
+    pub extern "C" fn fh_cursor_check_reads(_cur: *mut c_void) -> c_int {
+        -1
+    }
     #[no_mangle]
     pub extern "C" fn fh_cursor_fini(_cur: *mut c_void) {}
     #[no_mangle]

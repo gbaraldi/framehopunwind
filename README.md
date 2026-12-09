@@ -24,7 +24,7 @@ See [`include/framehopunwind.h`](include/framehopunwind.h) for the full, documen
 
 The split is deliberate:
 
-* **Read path — async-signal-safe** (`fh_capture_context`, `fh_context_from_ucontext`, `fh_cursor_init_no_alloc`, `fh_step`, `fh_get_reg`, `fh_cursor_fini`): no heap allocation (framehop `MustNotAllocateDuringUnwind` + a preallocated per-cursor `Cache`), no locks (module set read via a hand-rolled hazard-pointer snapshot, never the writer mutex), no `free` (retired snapshots are reclaimed only on the writer thread). `panic = "abort"` in release prevents unwinding across the FFI boundary.
+* **Read path — async-signal-safe** (`fh_capture_context`, `fh_context_from_ucontext`, `fh_cursor_init_no_alloc`, `fh_cursor_check_reads`, `fh_step`, `fh_get_reg`, `fh_cursor_fini`): no heap allocation (framehop `MustNotAllocateDuringUnwind` + a preallocated per-cursor `Cache`), no locks (module set read via a hand-rolled hazard-pointer snapshot, never the writer mutex), no `free` (retired snapshots are reclaimed only on the writer thread). `panic = "abort"` in release prevents unwinding across the FFI boundary.
 * **Mutating path — NOT signal-safe** (`fh_init`, `fh_fini`, `fh_thread_register`, `fh_modules_refresh`, `fh_register_jit*`, `fh_deregister_jit*`, `fh_slot_pool_create`, and `fh_cursor_init`, which may add slots): runs off the signal path (startup, dlopen, dlclose, JIT compile, a walk outside a signal handler). It needs no exclusion from concurrent walks, which read an immutable snapshot.
 
 A walk holds a cursor **slot** while it runs. `fh_cursor_init` takes it from a shared pool, which starts at `fh_init(num_slots)` slots (default 16, rounded up to a multiple of 8) and grows by 8 slots when all are busy, up to 1024. A walk that cannot allocate, such as one in a signal handler or of a suspended thread, uses `fh_cursor_init_no_alloc` with a pool the embedder made with `fh_slot_pool_create`; the embedder chooses how many such pools it needs and their sizes. Each slot holds preallocated caches of about 410 KiB on x86-64 and 540 KiB on aarch64 (framehop's rule cache has 16381 entries). A walk that finds no free slot returns an error and that sample is skipped. Only a walk on the shared pool allocates or waits: while another walk is growing the pool it waits for a slot for up to 100 ms.
@@ -39,7 +39,7 @@ A walk holds a cursor **slot** while it runs. `fh_cursor_init` takes it from a s
 
 ### Definitions
 
-The *read path* is `fh_capture_context`, `fh_context_from_ucontext`, `fh_context_from_thread_state`, `fh_cursor_init_no_alloc`, `fh_step`, `fh_get_reg` and `fh_cursor_fini`. The *mutating path* is every other entry point, plus the loader callbacks that this library installs on macOS and Windows. A *suspending thread* has suspended another thread and has not yet resumed it.
+The *read path* is `fh_capture_context`, `fh_context_from_ucontext`, `fh_context_from_thread_state`, `fh_cursor_init_no_alloc`, `fh_cursor_check_reads`, `fh_step`, `fh_get_reg` and `fh_cursor_fini`. The *mutating path* is every other entry point, plus the loader callbacks that this library installs on macOS and Windows. A *suspending thread* has suspended another thread and has not yet resumed it.
 
 ### Guarantees
 
