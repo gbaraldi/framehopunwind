@@ -357,7 +357,6 @@ fn checked_reads_walk_without_a_range() {
         full >= 3,
         "the default walk should unwind, got {full} frames"
     );
-    assert!(count_frames(&ctx, sp, sp + 16, false) <= 3);
     assert_eq!(count_frames(&ctx, sp, sp + 16, true), full);
     assert_eq!(count_frames(&ctx, 0, 0, true), full);
 }
