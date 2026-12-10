@@ -34,7 +34,7 @@ use crate::state::{self, Bytes};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod elf;
 #[cfg(target_os = "macos")]
-mod macho;
+pub(crate) mod macho;
 #[cfg(windows)]
 mod pe;
 

@@ -297,6 +297,28 @@ mod api {
         crate::modules::deregister_jit(text_lo);
     }
 
+    /// Add a Mach-O image mapped without dyld, which reports no add-image callback for it.
+    /// `header` is the image's `mach_header_64` in memory, and `slide` the difference
+    /// between its addresses and those it was linked at. The image must stay mapped and
+    /// unchanged until `fh_deregister_macho_image`. Returns 0 on success, `<0` if `header`
+    /// is not a 64-bit Mach-O image. Not async-signal-safe.
+    #[cfg(target_os = "macos")]
+    #[no_mangle]
+    pub extern "C" fn fh_register_macho_image(header: *const c_void, slide: u64) -> c_int {
+        // SAFETY: the caller keeps the image mapped until it deregisters it.
+        unsafe { crate::modules::macho::register_mapped_image(header.cast(), slide) }
+    }
+
+    /// Drop an image added with `fh_register_macho_image`, while it is still mapped. Walks
+    /// that started before this call may still read the image, so the caller unmaps it only
+    /// once none of those can be running. Not async-signal-safe.
+    #[cfg(target_os = "macos")]
+    #[no_mangle]
+    pub extern "C" fn fh_deregister_macho_image(header: *const c_void, slide: u64) {
+        // SAFETY: as for fh_register_macho_image; the image is still mapped.
+        unsafe { crate::modules::macho::deregister_mapped_image(header.cast(), slide) }
+    }
+
     /// Deregister a JIT module by the `.eh_frame` pointer used at registration. Convenient
     /// for `deregister_eh_frames(Addr, Size)`, which only retains `Addr`. Not signal-safe.
     #[no_mangle]

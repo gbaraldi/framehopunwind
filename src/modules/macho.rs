@@ -95,6 +95,45 @@ extern "C" fn on_remove_image(header: *const libc::mach_header, slide: libc::int
     }
 }
 
+/// Add an image that its caller mapped itself, without dyld, so no add-image callback
+/// reports it. `header` is its Mach-O header in memory and `slide` the difference between
+/// its addresses and the ones it was linked at. Returns 0, or -1 if `header` is not a
+/// 64-bit Mach-O image with a `__TEXT` segment.
+///
+/// # Safety
+/// The image must stay mapped and unchanged until [`deregister_mapped_image`].
+pub unsafe fn register_mapped_image(
+    header: *const libc::mach_header_64,
+    slide: u64,
+) -> libc::c_int {
+    if header.is_null() || (*header).magic != libc::MH_MAGIC_64 {
+        return -1;
+    }
+    match build_image(header, slide) {
+        Some((key, fp, module)) => {
+            super::image_added(key, fp, module);
+            0
+        }
+        None => -1,
+    }
+}
+
+/// Drop an image added with [`register_mapped_image`], before it is unmapped. A walk that
+/// already holds an older snapshot can still read it, so the caller must not unmap it while
+/// such a walk can run.
+///
+/// # Safety
+/// `header` and `slide` must be the ones the image was registered with, and the image must
+/// still be mapped.
+pub unsafe fn deregister_mapped_image(header: *const libc::mach_header_64, slide: u64) {
+    if header.is_null() || (*header).magic != libc::MH_MAGIC_64 {
+        return;
+    }
+    if let Some(key) = image_key(header, slide) {
+        super::image_removed(key);
+    }
+}
+
 /// First-pass scan: the image's key (`__TEXT` AVMA). Cheap.
 unsafe fn image_key(header: *const libc::mach_header_64, slide: u64) -> Option<u64> {
     let h = &*header;
@@ -282,6 +321,45 @@ mod tests {
     use super::*;
     use framehop::x86_64::{CacheX86_64, UnwindRegsX86_64, UnwinderX86_64};
     use framehop::{FrameAddress, MustNotAllocateDuringUnwind};
+
+    #[test]
+    fn mapped_image_is_tracked_until_deregistered() {
+        // Finish the initial replay first: images added during it are only published at its end.
+        init_callbacks();
+        // A Mach-O image in memory that dyld knows nothing about.
+        let mut image = vec![0u64; 0x4000 / 8];
+        let base = image.as_mut_ptr().cast::<u8>();
+        let put32 = |at: usize, v: u32| unsafe { base.add(at).cast::<u32>().write(v) };
+        let put64 = |at: usize, v: u64| unsafe { base.add(at).cast::<u64>().write(v) };
+        let header = base.cast::<libc::mach_header_64>();
+        let slide = base as u64; // linked at address 0
+        let tracked = || super::super::static_module_state(slide).0;
+
+        // Not a Mach-O image.
+        assert_eq!(unsafe { register_mapped_image(core::ptr::null(), 0) }, -1);
+        assert_eq!(unsafe { register_mapped_image(header, slide) }, -1);
+
+        // A Mach-O image without a __TEXT segment.
+        put32(0, libc::MH_MAGIC_64);
+        assert_eq!(unsafe { register_mapped_image(header, slide) }, -1);
+        assert!(!tracked());
+
+        // One __TEXT segment, with one __unwind_info section.
+        put32(16, 1); // ncmds
+        put32(20, 72 + 80); // sizeofcmds
+        put32(32, LC_SEGMENT_64);
+        put32(36, 72 + 80);
+        unsafe { base.add(40).copy_from(b"__TEXT".as_ptr(), 6) };
+        put64(32 + 32, 0x4000); // vmsize
+        put32(32 + 64, 1); // nsects
+        unsafe { base.add(104).copy_from(b"__unwind_info".as_ptr(), 13) };
+        put64(104 + 32, 0x2000);
+        put64(104 + 40, 28);
+        assert_eq!(unsafe { register_mapped_image(header, slide) }, 0);
+        assert!(tracked());
+        unsafe { deregister_mapped_image(header, slide) };
+        assert!(!tracked());
+    }
 
     #[test]
     fn large_image_keeps_text_for_prologue_and_epilogue_unwinding() {
