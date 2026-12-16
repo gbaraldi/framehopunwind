@@ -1,0 +1,29 @@
+name: Release
+
+# For a tag vX.Y.Z, attach the crates in Cargo.lock to the release as
+# framehopunwind-vX.Y.Z-vendor.tar.gz, so that a build from source needs no network:
+#   tar -xzf framehopunwind-vX.Y.Z-vendor.tar.gz   # gives vendor/
+#   cargo build --release --locked --offline \
+#     --config 'source.crates-io.replace-with="vendored-sources"' \
+#     --config 'source.vendored-sources.directory="vendor"'
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo vendor --locked --versioned-dirs vendor
+      - run: tar -czf "framehopunwind-${GITHUB_REF_NAME}-vendor.tar.gz" vendor
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes ""
+          gh release upload "$GITHUB_REF_NAME" "framehopunwind-${GITHUB_REF_NAME}-vendor.tar.gz" --clobber
