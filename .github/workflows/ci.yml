@@ -35,6 +35,9 @@ jobs:
       - name: No-allocation test (a walk on an unregistered thread through a dlopen-ed library)
         if: runner.os != 'Windows'
         run: sh tests/run_c_no_alloc.sh
+      - name: Refresh-on-miss test (a walk through an object loaded without a refresh)
+        if: runner.os != 'Windows'
+        run: sh tests/run_c_refresh_on_miss.sh
 
   # The declared rust-version must actually build the crate.
   msrv:

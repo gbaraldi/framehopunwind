@@ -48,6 +48,9 @@ use crate::arch::{self, FhContext};
 use crate::state::{self, Snapshot};
 
 /// Magic written into a live cursor, to catch use-of-uninitialized / double-fini.
+/// How many times one walk rescans the loaded objects for an address in none of them.
+const MISS_REFRESHES: u8 = 2;
+
 const CURSOR_MAGIC: u64 = 0x46_48_43_55_52_53_00_01; // "FHCURS\0\x01"
 
 /// Caller-allocated opaque cursor. Must be at least this size; the C header sizes it
@@ -229,6 +232,8 @@ fn cursor_init_impl(
     } else {
         (0, 0)
     };
+    // Only a walk that may allocate may also take the loader's lock.
+    inner.refreshes_left = if pool.is_none() { MISS_REFRESHES } else { 0 };
 
     // SAFETY: cur is valid for writes (see above).
     unsafe {
@@ -361,6 +366,52 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
     // SAFETY: a snapshot's id is not 0 and no other snapshot has it.
     let module =
         unsafe { crate::modlist::MEMO.find(&snap.unw, snap.id, cur_addr.address_for_lookup()) };
+    // An address in no known object can be in one that was loaded since the last
+    // fh_modules_refresh. A walk that may take locks rescans the loaded objects then, at
+    // most MISS_REFRESHES times, and not for an address that a rescan of this set of
+    // objects already did not find. It does not rescan inside this library's own mutating
+    // path either, as for a walk made by an allocation hook: the locks are held.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let module = match module {
+        None if inner.refreshes_left > 0
+            && cur_addr.address_for_lookup() != 0
+            && !crate::modules::miss::is_known(cur_addr.address_for_lookup(), snap.id)
+            && !crate::modules::mutating_here() =>
+        {
+            inner.refreshes_left -= 1;
+            let current = crate::modules::refresh_for_miss();
+            let p = state::acquire_snapshot(slot_idx);
+            if p.is_null() {
+                inner.done = true;
+                return 0;
+            }
+            inner.snapshot = p;
+            // SAFETY: hazard-protected for this slot until fini. The snapshot it replaces
+            // is not used after this.
+            let snap: &Snapshot = unsafe { &*p };
+            // A new object can be above every address that the mask was made for.
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mask = ptr_auth_mask(snap.max_code_addr);
+                if mask != inner.regs.lr_mask().0 {
+                    inner.regs = framehop::aarch64::UnwindRegsAarch64::new_with_ptr_auth_mask(
+                        framehop::aarch64::PtrAuthMask(mask),
+                        inner.regs.lr(),
+                        inner.regs.sp(),
+                        inner.regs.fp(),
+                    );
+                }
+            }
+            let address = cur_addr.address_for_lookup();
+            // SAFETY: as above.
+            let module = unsafe { crate::modlist::MEMO.find(&snap.unw, snap.id, address) };
+            if module.is_none() && current {
+                crate::modules::miss::record(address, snap.id);
+            }
+            module
+        }
+        module => module,
+    };
     let result = UnwinderNative::unwind_frame_with_module(
         module,
         cur_addr,

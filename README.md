@@ -39,7 +39,7 @@ A walk holds a cursor **slot** while it runs. `fh_cursor_init` takes it from a s
 
 ### Definitions
 
-The *read path* is `fh_capture_context`, `fh_context_from_ucontext`, `fh_context_from_thread_state`, `fh_cursor_init_no_alloc`, `fh_step`, `fh_get_reg` and `fh_cursor_fini`. The *mutating path* is every other entry point, plus the loader callbacks that this library installs on macOS and Windows. A *suspending thread* has suspended another thread and has not yet resumed it.
+The *read path* is `fh_capture_context`, `fh_context_from_ucontext`, `fh_context_from_thread_state`, `fh_cursor_init_no_alloc`, `fh_step` on a cursor from it, `fh_get_reg` and `fh_cursor_fini`. The *mutating path* is every other entry point, `fh_step` on a cursor from `fh_cursor_init` (on Linux and FreeBSD it rescans the loaded objects when it meets an address in none of them), plus the loader callbacks that this library installs on macOS and Windows. A *suspending thread* has suspended another thread and has not yet resumed it.
 
 ### Guarantees
 

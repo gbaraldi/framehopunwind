@@ -9,7 +9,8 @@
  *     fh_context_from_thread_state, fh_cursor_init_no_alloc, fh_step, fh_get_reg and
  *     fh_cursor_fini. Safe to call from a signal handler / profiler sampler. No
  *     allocation, no locks, no free. fh_supported and fh_jit_register_failures only
- *     read a value and are safe there too.
+ *     read a value and are safe there too. fh_step is on the read path only for a
+ *     cursor from fh_cursor_init_no_alloc: see fh_cursor_init.
  *
  *   * Mutating path (NOT async-signal-safe): every other entry point. fh_init, fh_fini,
  *     fh_modules_refresh, fh_register_jit*, fh_deregister_jit*, fh_jit_module_count,
@@ -64,7 +65,11 @@
  * Module lifetime. The unwind tables and code of loaded objects, and the .eh_frame
  * buffers of JIT modules, are read in place, never copied. fh_modules_refresh updates the
  * set after a dlopen or dlclose (obligations 3, 4 and 6). Until then, walks use the old
- * set, and frames in newly loaded objects are unwound by frame pointer. On macOS, and on
+ * set, and frames in newly loaded objects are unwound by frame pointer. On Linux and
+ * FreeBSD, a walk from fh_cursor_init also updates the set itself, in fh_step, when it
+ * meets an address in no object of the set. It does so at most twice in a walk, and
+ * usually not again within a second for an address that a rescan did not find, so code
+ * that stays outside every object does not make each walk rescan. On macOS, and on
  * Windows when it accepts this library's DLL notifications, the loader also notifies this
  * library of every load and unload: an object's module is removed before the object is
  * unmapped, and fh_modules_refresh only repeats an initial scan that failed. Once process
@@ -161,7 +166,7 @@ int fh_supported(void);
  * Call once at startup. A later call can add slots to the pool, never remove them. */
 int fh_init(size_t num_slots);
 
-/* Re-scan loaded modules. A walk uses the set of loaded objects as of the last call. Call
+/* Re-scan loaded modules. A walk uses the set of loaded objects as of the last rescan. Call
  * after every dlopen and dlclose (obligation 6), where the mutating path is permitted
  * (obligations 3 and 4). JIT modules are unaffected. If a scan fails, the set stays as it
  * was. On macOS this call has no effect after fh_init. On Windows it rescans only until a
@@ -205,6 +210,8 @@ void fh_context_from_thread_state(fh_context *ctx, const void *thread_state);
  * another walk is adding slots it does not block: it retries for up to 100 ms, then
  * fails. It fails at once when the pool is full at 1024 slots. NOT async-signal-safe: in
  * a signal handler, or while another thread is suspended, use fh_cursor_init_no_alloc.
+ * The same holds for fh_step on this cursor, which on Linux and FreeBSD takes the
+ * loader's lock and allocates when it meets an address in no known object.
  *
  * The walk reads the stack only in [stack_lo, stack_hi) and [stack_lo2, stack_hi2). A
  * range with lo >= hi is empty. Pass the exact range of the stack *ctx is on, which makes
