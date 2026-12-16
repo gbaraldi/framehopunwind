@@ -34,7 +34,7 @@ use crate::state::{self, Bytes};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod elf;
 #[cfg(target_os = "macos")]
-mod macho;
+pub(crate) mod macho;
 #[cfg(windows)]
 mod pe;
 
@@ -329,26 +329,29 @@ pub(crate) fn macos_end_batch() {
 /// Record one loaded image (dyld add-image callback or its installation replay; Windows
 /// loaded notification). `module` is `None` for an image without unwind info, which is
 /// still tracked so its unload and any base-address reuse are seen.
+///
+/// It is permitted to register the same image twice, but not to register a different
+/// image at the `key`. The old image must be deregistered first in that case.
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) fn image_added(key: u64, fp: u64, module: Option<Module<Bytes>>) {
     let mut reg = registry();
+    if let Some(&known) = reg.static_mods.get(&key) {
+        debug_assert_eq!(known, fp, "a different image is recorded at {key:#x}");
+        return;
+    }
     #[cfg(target_os = "macos")]
     if reg.batching {
+        if let Some(&(_, known, _)) = reg.pending.iter().find(|(k, _, _)| *k == key) {
+            debug_assert_eq!(known, fp, "a different image is recorded at {key:#x}");
+            return;
+        }
         if let Some(module) = module {
             reg.pending.push((key, fp, module));
         }
         return;
     }
-    let replace = reg.static_mods.contains_key(&key);
-    if replace || module.is_some() {
-        state::with_writer(|unw| {
-            if replace {
-                unw.remove_module(key);
-            }
-            if let Some(module) = module {
-                unw.add_module(module);
-            }
-        });
+    if let Some(module) = module {
+        state::with_writer(|unw| unw.add_module(module));
     }
     reg.static_mods.insert(key, fp);
     reg.static_seq += 1;
