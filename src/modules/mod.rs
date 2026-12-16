@@ -94,8 +94,46 @@ static REGISTRY: LazyLock<Mutex<Registry>> = LazyLock::new(|| {
     })
 });
 
-fn registry() -> std::sync::MutexGuard<'static, Registry> {
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+/// The thread that holds `REGISTRY`, as its `thread_hint`, or 0.
+static REGISTRY_OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+struct RegistryGuard(std::sync::MutexGuard<'static, Registry>);
+
+impl core::ops::Deref for RegistryGuard {
+    type Target = Registry;
+    fn deref(&self) -> &Registry {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for RegistryGuard {
+    fn deref_mut(&mut self) -> &mut Registry {
+        &mut self.0
+    }
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        REGISTRY_OWNER.store(0, core::sync::atomic::Ordering::Release);
+    }
+}
+
+fn registry() -> RegistryGuard {
+    let guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    REGISTRY_OWNER.store(
+        crate::arch::thread_hint(),
+        core::sync::atomic::Ordering::Release,
+    );
+    RegistryGuard(guard)
+}
+
+/// Whether the calling thread is inside this library's mutating path, where a walk must
+/// not start another rescan: it would wait for a lock that the thread already holds.
+/// Async-signal-safe.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn mutating_here() -> bool {
+    let me = crate::arch::thread_hint();
+    REGISTRY_OWNER.load(core::sync::atomic::Ordering::Acquire) == me || state::writer_is(me)
 }
 
 /// Windows: a scan has published the set while the DLL notifications were registered.
@@ -155,27 +193,35 @@ pub mod miss {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     const ENTRIES: usize = 256;
-    /// Each entry is a page number, with the low bits of the id of the snapshot that did
-    /// not have it above the page number. 0 for an unused entry.
-    static PAGES: [AtomicU64; ENTRIES] = [const { AtomicU64::new(0) }; ENTRIES];
+    /// Each entry is a hash of a page number and of the id of the snapshot that did not
+    /// have that page. 0 for an unused entry.
+    static ENTRIES_OF: [AtomicU64; ENTRIES] = [const { AtomicU64::new(0) }; ENTRIES];
 
     fn key(address: u64, snapshot_id: u64) -> (usize, u64) {
-        let page = (address >> 12) & ((1 << 52) - 1);
-        let hash = page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
-        (hash as usize % ENTRIES, (snapshot_id << 52) | page)
+        let page = address >> 12;
+        let hash = page.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let value = hash ^ snapshot_id.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+        ((hash >> 32) as usize % ENTRIES, value | 1)
     }
 
     /// Whether a rescan for `address` already found nothing, with the set of objects of
     /// the snapshot `snapshot_id`. Async-signal-safe.
     pub fn is_known(address: u64, snapshot_id: u64) -> bool {
         let (index, value) = key(address, snapshot_id);
-        PAGES[index].load(Ordering::Relaxed) == value
+        ENTRIES_OF[index].load(Ordering::Relaxed) == value
     }
 
     pub fn record(address: u64, snapshot_id: u64) {
         let (index, value) = key(address, snapshot_id);
-        PAGES[index].store(value, Ordering::Relaxed);
+        ENTRIES_OF[index].store(value, Ordering::Relaxed);
     }
+}
+
+/// Rescan for a walk that met an address in no known object. Returns whether the set is
+/// now current, so that the address is known to be in no object.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn refresh_for_miss() -> bool {
+    scan()
 }
 
 /// Re-scan loaded modules (`fh_modules_refresh`). Off the signal path.

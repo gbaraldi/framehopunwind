@@ -22,8 +22,12 @@ static void callback(void *arg)
     if (fh_cursor_init(&cursor, &ctx, 0, 0, 0, 0) != 0)
         return;
     uint64_t ip, sp, start;
-    for (int i = 0; i < 64 && fh_step(&cursor, &ip, &sp) > 0; i++) {
-        if (fh_find_function_start(ip - 1, &start) && start == (uint64_t)(uintptr_t)host_marker)
+    int more = 1;
+    for (int i = 0; i < 64 && more; i++) {
+        /* the frame is valid also when no more follow */
+        more = fh_step(&cursor, &ip, &sp) > 0;
+        if (ip != 0 && fh_find_function_start(ip - 1, &start) &&
+            start == (uint64_t)(uintptr_t)host_marker)
             reached = 1;
     }
     fh_cursor_fini(&cursor);

@@ -240,8 +240,9 @@ mod api {
 
     /// Output the current frame's ip/sp into `*ip`/`*sp`, then advance one frame.
     /// Returns `>0` if more frames may follow, `0` at a clean end, `<0` on error.
-    /// Async-signal-safe. (Outputs are written through raw pointers, so `ip == sp`
-    /// aliasing is tolerated.)
+    /// Async-signal-safe for a cursor from `fh_cursor_init_no_alloc`. On Linux and
+    /// FreeBSD, a cursor from `fh_cursor_init` can rescan the loaded objects here.
+    /// (Outputs are written through raw pointers, so `ip == sp` aliasing is tolerated.)
     #[no_mangle]
     pub extern "C" fn fh_step(cur: *mut FhCursor, ip: *mut u64, sp: *mut u64) -> c_int {
         if cur.is_null() || ip.is_null() || sp.is_null() {

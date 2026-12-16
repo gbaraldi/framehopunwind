@@ -73,8 +73,8 @@ pub struct SlotInner {
     pub stack_lo2: u64,
     pub stack_hi2: u64,
     /// Whether the walk may take locks and allocate, so that it rescans the loaded objects
-    /// when it meets an address in none of them.
-    pub refresh_on_miss: bool,
+    /// when it meets an address in none of them, this many more times.
+    pub refreshes_left: u8,
 }
 
 /// A reusable unwinding slot: a hazard cell + a preallocated cache + per-walk state.
@@ -142,7 +142,7 @@ fn placeholder_inner() -> SlotInner {
         stack_hi: 0,
         stack_lo2: 0,
         stack_hi2: 0,
-        refresh_on_miss: false,
+        refreshes_left: 0,
     }
 }
 
@@ -511,12 +511,33 @@ fn reclaim(st: &mut WriterState) {
     });
 }
 
+/// The thread that holds `WRITER`, as its `thread_hint`, or 0.
+static WRITER_OWNER: AtomicU64 = AtomicU64::new(0);
+
+/// Clears `WRITER_OWNER` when the writer is done, before `WRITER` is unlocked.
+struct WriterOwner;
+
+impl Drop for WriterOwner {
+    fn drop(&mut self) {
+        WRITER_OWNER.store(0, Ordering::Release);
+    }
+}
+
+/// Whether the thread with this `thread_hint` is publishing a module set.
+/// Async-signal-safe.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn writer_is(thread: u64) -> bool {
+    WRITER_OWNER.load(Ordering::Acquire) == thread
+}
+
 /// Run a mutation against a fresh clone of the current module set and publish it.
 ///
 /// `f` receives an [`Unw`] (cloned from the current snapshot, or empty) and adds /
 /// removes modules. Off the signal path; allocates.
 pub fn with_writer<R>(f: impl FnOnce(&mut Unw) -> R) -> R {
     let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    WRITER_OWNER.store(crate::arch::thread_hint(), Ordering::Release);
+    let _owner = WriterOwner;
 
     let cur = CURRENT.load(Ordering::Acquire);
     let mut new_unw: Unw = if cur.is_null() {

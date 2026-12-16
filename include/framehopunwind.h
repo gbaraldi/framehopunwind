@@ -67,8 +67,10 @@
  * set after a dlopen or dlclose (obligations 3, 4 and 6). Until then, walks use the old
  * set, and frames in newly loaded objects are unwound by frame pointer. On Linux and
  * FreeBSD, a walk from fh_cursor_init also updates the set itself, in fh_step, when it
- * meets an address in no object of the set; it does so once for each such address and
- * set, so code that stays outside every object does not make each walk rescan. On macOS, and on
+ * meets an address in no object of the set. It does so at most twice in a walk, and
+ * usually not again for an address that a rescan did not find, so code that stays
+ * outside every object does not make each walk rescan. An object loaded over such an
+ * address is found at the next rescan that sees a change. On macOS, and on
  * Windows when it accepts this library's DLL notifications, the loader also notifies this
  * library of every load and unload: an object's module is removed before the object is
  * unmapped, and fh_modules_refresh only repeats an initial scan that failed. Once process
@@ -165,7 +167,7 @@ int fh_supported(void);
  * Call once at startup. A later call can add slots to the pool, never remove them. */
 int fh_init(size_t num_slots);
 
-/* Re-scan loaded modules. A walk uses the set of loaded objects as of the last call. Call
+/* Re-scan loaded modules. A walk uses the set of loaded objects as of the last rescan. Call
  * after every dlopen and dlclose (obligation 6), where the mutating path is permitted
  * (obligations 3 and 4). JIT modules are unaffected. If a scan fails, the set stays as it
  * was. On macOS this call has no effect after fh_init. On Windows it rescans only until a

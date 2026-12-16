@@ -1117,3 +1117,18 @@ fn function_start_is_found_from_the_unwind_table() {
     assert_eq!(modules::function_start(0), None);
     assert_eq!(modules::function_start(&DATA as *const u64 as u64), None);
 }
+
+/// A walk made while its thread publishes a module set must not rescan: the rescan would
+/// wait for the lock that the thread holds.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[test]
+fn mutating_path_is_seen_by_its_own_thread_only() {
+    assert!(!crate::modules::mutating_here());
+    crate::state::with_writer(|_| {
+        assert!(crate::modules::mutating_here());
+        std::thread::spawn(|| assert!(!crate::modules::mutating_here()))
+            .join()
+            .unwrap();
+    });
+    assert!(!crate::modules::mutating_here());
+}
