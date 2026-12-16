@@ -193,9 +193,24 @@ pub mod miss {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     const ENTRIES: usize = 256;
-    /// Each entry is a hash of a page number and of the id of the snapshot that did not
-    /// have that page. 0 for an unused entry.
-    static ENTRIES_OF: [AtomicU64; ENTRIES] = [const { AtomicU64::new(0) }; ENTRIES];
+    /// How long an entry holds. An object can be loaded over a remembered address with no
+    /// rescan that sees it, so a walk rescans for the address again after this time.
+    const LIFETIME_MS: u64 = 1000;
+
+    struct Entry {
+        /// A hash of a page number and of the id of the snapshot that did not have that
+        /// page. 0 for an unused entry.
+        key: AtomicU64,
+        /// When the rescan was, in milliseconds of the monotonic clock.
+        time: AtomicU64,
+    }
+
+    static TABLE: [Entry; ENTRIES] = [const {
+        Entry {
+            key: AtomicU64::new(0),
+            time: AtomicU64::new(0),
+        }
+    }; ENTRIES];
 
     fn key(address: u64, snapshot_id: u64) -> (usize, u64) {
         let page = address >> 12;
@@ -204,16 +219,32 @@ pub mod miss {
         ((hash >> 32) as usize % ENTRIES, value | 1)
     }
 
-    /// Whether a rescan for `address` already found nothing, with the set of objects of
-    /// the snapshot `snapshot_id`. Async-signal-safe.
+    fn now_ms() -> u64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is valid for the write. The clock exists on Linux and FreeBSD.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
+    }
+
+    /// Whether a rescan for `address` found nothing a short time ago, with the set of
+    /// objects of the snapshot `snapshot_id`.
     pub fn is_known(address: u64, snapshot_id: u64) -> bool {
         let (index, value) = key(address, snapshot_id);
-        ENTRIES_OF[index].load(Ordering::Relaxed) == value
+        let entry = &TABLE[index];
+        // The two fields can be of different rescans, which at worst makes one walk rescan
+        // early or late.
+        entry.key.load(Ordering::Relaxed) == value
+            && now_ms().wrapping_sub(entry.time.load(Ordering::Relaxed)) < LIFETIME_MS
     }
 
     pub fn record(address: u64, snapshot_id: u64) {
         let (index, value) = key(address, snapshot_id);
-        ENTRIES_OF[index].store(value, Ordering::Relaxed);
+        let entry = &TABLE[index];
+        entry.time.store(now_ms(), Ordering::Relaxed);
+        entry.key.store(value, Ordering::Relaxed);
     }
 }
 

@@ -68,9 +68,8 @@
  * set, and frames in newly loaded objects are unwound by frame pointer. On Linux and
  * FreeBSD, a walk from fh_cursor_init also updates the set itself, in fh_step, when it
  * meets an address in no object of the set. It does so at most twice in a walk, and
- * usually not again for an address that a rescan did not find, so code that stays
- * outside every object does not make each walk rescan. An object loaded over such an
- * address is found at the next rescan that sees a change. On macOS, and on
+ * usually not again within a second for an address that a rescan did not find, so code
+ * that stays outside every object does not make each walk rescan. On macOS, and on
  * Windows when it accepts this library's DLL notifications, the loader also notifies this
  * library of every load and unload: an object's module is removed before the object is
  * unmapped, and fh_modules_refresh only repeats an initial scan that failed. Once process
