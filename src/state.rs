@@ -72,6 +72,9 @@ pub struct SlotInner {
     /// on a signal stack.
     pub stack_lo2: u64,
     pub stack_hi2: u64,
+    /// Whether the walk may take locks and allocate, so that it rescans the loaded objects
+    /// when it meets an address in none of them.
+    pub refresh_on_miss: bool,
 }
 
 /// A reusable unwinding slot: a hazard cell + a preallocated cache + per-walk state.
@@ -139,6 +142,7 @@ fn placeholder_inner() -> SlotInner {
         stack_hi: 0,
         stack_lo2: 0,
         stack_hi2: 0,
+        refresh_on_miss: false,
     }
 }
 

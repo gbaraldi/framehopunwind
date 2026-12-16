@@ -148,6 +148,36 @@ pub fn function_start(pc: u64) -> Option<u64> {
     }
 }
 
+/// The addresses at which a walk found no module right after a rescan of the loaded
+/// objects, so that the next walk through the same code does not rescan.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub mod miss {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const ENTRIES: usize = 256;
+    /// Each entry is a page number, with the low bits of the id of the snapshot that did
+    /// not have it above the page number. 0 for an unused entry.
+    static PAGES: [AtomicU64; ENTRIES] = [const { AtomicU64::new(0) }; ENTRIES];
+
+    fn key(address: u64, snapshot_id: u64) -> (usize, u64) {
+        let page = (address >> 12) & ((1 << 52) - 1);
+        let hash = page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+        (hash as usize % ENTRIES, (snapshot_id << 52) | page)
+    }
+
+    /// Whether a rescan for `address` already found nothing, with the set of objects of
+    /// the snapshot `snapshot_id`. Async-signal-safe.
+    pub fn is_known(address: u64, snapshot_id: u64) -> bool {
+        let (index, value) = key(address, snapshot_id);
+        PAGES[index].load(Ordering::Relaxed) == value
+    }
+
+    pub fn record(address: u64, snapshot_id: u64) {
+        let (index, value) = key(address, snapshot_id);
+        PAGES[index].store(value, Ordering::Relaxed);
+    }
+}
+
 /// Re-scan loaded modules (`fh_modules_refresh`). Off the signal path.
 #[cfg(not(target_os = "macos"))]
 pub fn refresh() {

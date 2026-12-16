@@ -229,6 +229,8 @@ fn cursor_init_impl(
     } else {
         (0, 0)
     };
+    // Only a walk that may allocate may also take the loader's lock.
+    inner.refresh_on_miss = pool.is_none();
 
     // SAFETY: cur is valid for writes (see above).
     unsafe {
@@ -361,6 +363,34 @@ pub fn step(cur: *mut FhCursor, out_ip: *mut u64, out_sp: *mut u64) -> c_int {
     // SAFETY: a snapshot's id is not 0 and no other snapshot has it.
     let module =
         unsafe { crate::modlist::MEMO.find(&snap.unw, snap.id, cur_addr.address_for_lookup()) };
+    // An address in no known object can be in one that was loaded since the last
+    // fh_modules_refresh. A walk that may take locks rescans the loaded objects then, once
+    // for each such address and set of objects.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let module = match module {
+        None if inner.refresh_on_miss
+            && !crate::modules::miss::is_known(cur_addr.address_for_lookup(), snap.id) =>
+        {
+            crate::modules::refresh();
+            let p = state::acquire_snapshot(slot_idx);
+            if p.is_null() {
+                inner.done = true;
+                return 0;
+            }
+            inner.snapshot = p;
+            // SAFETY: hazard-protected for this slot until fini. The snapshot it replaces
+            // is not used after this.
+            let snap: &Snapshot = unsafe { &*p };
+            let address = cur_addr.address_for_lookup();
+            // SAFETY: as above.
+            let module = unsafe { crate::modlist::MEMO.find(&snap.unw, snap.id, address) };
+            if module.is_none() {
+                crate::modules::miss::record(address, snap.id);
+            }
+            module
+        }
+        module => module,
+    };
     let result = UnwinderNative::unwind_frame_with_module(
         module,
         cur_addr,
