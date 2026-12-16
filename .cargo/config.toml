@@ -7,8 +7,11 @@ rustflags = ["-C", "force-frame-pointers=yes"]
 # don't depend on the linker's basename fallback for soname-less libraries. NB: a matching
 # [target.'cfg(...)'] rustflags entry REPLACES build.rustflags, so repeat the
 # frame-pointer flag here. (The -soname link-arg is inert for rlib/test artifacts.)
+# The library links to libgcc_s. The $ORIGIN run path makes it find a copy shipped next to
+# it, also when the program that loads it has no run path of its own.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))']
 rustflags = [
     "-C", "force-frame-pointers=yes",
     "-C", "link-arg=-Wl,-soname,libframehopunwind.so",
+    "-C", "link-arg=-Wl,-rpath,$ORIGIN",
 ]
